@@ -1,0 +1,23 @@
+{
+  "$comment": "ライセンス一覧の審査済みの設定（scripts/licenses/reviewed.ts が読む）。aliases：SPDX でない古い表記を正規化する対応（宣言の全体と、大文字・小文字を区別せずに一致したときだけ置き換える）。packages：SPDX の一覧に無い ID（LicenseRef-* など）を、そのパッケージに限って認める。本文を読み、GPL 系でないことを確かめた上で、理由とともに載せる。extraTexts：パッケージの中の入れ子のファイルで、取り込んだ別のコードのライセンス本文を持つもの（名前の決まりではパッケージのフォルダ直下しか拾わない。設計書 14 章）を、そのパッケージに限って足す。ファイルが無い・パッケージが製品の依存に無いときは生成を失敗させる。",
+  "aliases": [
+    { "from": "Apache 2.0", "to": "Apache-2.0", "reason": "Apache License 2.0 の古い表記" },
+    { "from": "Apache License 2.0", "to": "Apache-2.0", "reason": "Apache License 2.0 の古い表記" },
+    { "from": "Apache License, Version 2.0", "to": "Apache-2.0", "reason": "Apache License 2.0 の古い表記" }
+  ],
+  "packages": [],
+  "extraTexts": [
+    {
+      "ecosystem": "rust",
+      "name": "tracing-core",
+      "file": "src/spin/LICENSE",
+      "reason": "spin 0.5.2 を取り込んだコード（src/spin/）の MIT の本文（Copyright (c) 2014 Mathijs van de Nes）。src/spin は feature std が無いときにコンパイルされ、製品の依存（softbuffer → tracing）では tracing-core を std なしで使う（cargo tree -e features で確かめた。LN1）"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "regex-syntax",
+      "file": "src/unicode_tables/LICENSE-UNICODE",
+      "reason": "Unicode のデータから作った表（src/unicode_tables/）の Unicode License（UNICODE, INC. LICENSE AGREEMENT）。製品の依存（regex）では feature unicode を有効にして表を取り込む（cargo tree -e features で確かめた。LN1）"
+    }
+  ]
+}

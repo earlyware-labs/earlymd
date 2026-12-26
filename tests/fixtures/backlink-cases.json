@@ -1,0 +1,50 @@
+{
+  "description": "get_backlinks の数え方（設計書 11.3、docs/contracts/ipc.md の get_backlinks）。Rust（src-tauri/src/index/tests.rs の shared_backlink_cases）とモック（src/lib/ipc/mock/backlinks.test.ts）が同じものを読む。files は Vault のファイルと本文（.md 以外は添付）。各 case の target で get_backlinks を呼び、expected（LinkSource[]）と一致することを確かめる。解決結果がちょうど 1 件のリンクだけを数え、同じノートの中を指すリンク（[[#見出し]]・[x](#見出し)）は数えない。本文はモックの簡易な抽出でも同じ結果になる書き方（コードブロック・フロントマター・参照形式を使わない）に限る",
+  "files": {
+    "a.md": "# A\n[[#A]]\n[自分](#A)",
+    "dir/a.md": "",
+    "b.md": "",
+    "2026.11.17 会議.md": "",
+    "図.png": "",
+    "dir/a#b %c.md": "",
+    "src.md": "[[b]] と [[b#節|表示]]\n[md](b.md) ![[図.png]]\n[[a]]\n[[dir/a]] [rel](dir/a.md)\n[[2026.11.17 会議]]\n[enc](dir/a%23b%20%25c.md)\n[[#節]] [x](#節)\n[hidden](dir%2Fa.md)",
+    "dir/src2.md": "[up](../b.md)\n[same](./a.md)\n[[B]]"
+  },
+  "cases": [
+    {
+      "note": "Wiki・見出しつき・表示名つき・Markdown・大文字小文字・相対",
+      "target": "b.md",
+      "expected": [
+        { "path": "dir/src2.md", "links": [{ "line": 1, "lineText": "[up](../b.md)" }, { "line": 3, "lineText": "[[B]]" }] },
+        {
+          "path": "src.md",
+          "links": [
+            { "line": 1, "lineText": "[[b]] と [[b#節|表示]]" },
+            { "line": 1, "lineText": "[[b]] と [[b#節|表示]]" },
+            { "line": 2, "lineText": "[md](b.md) ![[図.png]]" }
+          ]
+        }
+      ]
+    },
+    { "note": "添付の埋め込み", "target": "図.png", "expected": [{ "path": "src.md", "links": [{ "line": 2, "lineText": "[md](b.md) ![[図.png]]" }] }] },
+    { "note": "同名が 2 件あるファイル名だけのリンクは数えない。同じノートの中を指すリンクも数えない", "target": "a.md", "expected": [] },
+    {
+      "note": "パス付き Wiki・相対の Markdown",
+      "target": "dir/a.md",
+      "expected": [
+        { "path": "dir/src2.md", "links": [{ "line": 2, "lineText": "[same](./a.md)" }] },
+        {
+          "path": "src.md",
+          "links": [
+            { "line": 4, "lineText": "[[dir/a]] [rel](dir/a.md)" },
+            { "line": 4, "lineText": "[[dir/a]] [rel](dir/a.md)" }
+          ]
+        }
+      ]
+    },
+    { "note": "名前に . を含むノート", "target": "2026.11.17 会議.md", "expected": [{ "path": "src.md", "links": [{ "line": 5, "lineText": "[[2026.11.17 会議]]" }] }] },
+    { "note": "エンコードされた # ・空白・%", "target": "dir/a#b %c.md", "expected": [{ "path": "src.md", "links": [{ "line": 6, "lineText": "[enc](dir/a%23b%20%25c.md)" }] }] },
+    { "note": "同じノートの中を指すリンクだけのノート", "target": "src.md", "expected": [] },
+    { "note": "無いファイル", "target": "none.md", "expected": [] }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "file-mode",
+  "description": "ファイルモードのウィンドウの権限（FM1、設計書 6.2・12.6.8）。ファイルモードのコマンドと、外部 URL を開く・設定を読む・イベントの受け取り（listen・unlisten）・終了処理のウィンドウの破棄（destroy）・ウィンドウのタイトルの設定（前面のタブのファイル名）だけを許可する。Vault のコマンド（open_vault・rename_entry・trash_entry・search など）は許可しない",
+  "windows": [
+    "file"
+  ],
+  "local": true,
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-destroy",
+    "core:window:allow-set-title",
+    "allow-take-file-window-requests",
+    "allow-read-file",
+    "allow-save-file",
+    "allow-pick-file-save-path",
+    "allow-close-file",
+    "allow-save-file-attachment",
+    "allow-open-file-link",
+    "allow-resolve-file-image",
+    "allow-reveal-file-attachment",
+    "allow-open-file-folder-as-vault",
+    "allow-hand-over-file-to-vault",
+    "allow-pick-files-to-open",
+    "allow-create-new-file",
+    "allow-get-file-mode-state",
+    "allow-set-file-mode-state",
+    "allow-open-external",
+    "allow-get-settings"
+  ]
+}

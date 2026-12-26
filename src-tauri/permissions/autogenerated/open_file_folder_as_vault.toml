@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-file-folder-as-vault"
+description = "Enables the open_file_folder_as_vault command without any pre-configured scope."
+commands.allow = ["open_file_folder_as_vault"]
+
+[[permission]]
+identifier = "deny-open-file-folder-as-vault"
+description = "Denies the open_file_folder_as_vault command without any pre-configured scope."
+commands.deny = ["open_file_folder_as_vault"]

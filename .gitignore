@@ -1,0 +1,20 @@
+node_modules/
+dist/
+build/
+src-tauri/target/
+src-tauri/gen/
+target/
+*.log
+.DS_Store
+.vscode/
+.idea/
+
+# 作業用のメモ（リポジトリに入れない）
+*.local.md
+
+# R1 の配布物（scripts/release/package.ps1 の出力。コミットしない）
+dist-release/
+
+# エディタの退避・取り消しの履歴（PB1）
+*~
+*.un~

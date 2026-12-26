@@ -1,0 +1,6733 @@
+{
+ "note": "モック（src/lib/ipc/mock/text.ts）の結果から作った正解例。Rust（B3）の index::search と、モックの searchCases.test.ts の両方がこれと照合する。",
+ "cases": [
+  {
+   "name": "半角カナと全角カナ",
+   "text": "ｶﾞｲﾄﾞ",
+   "query": "ガイド",
+   "terms": [
+    "ガイド"
+   ],
+   "normalized": "ガイド",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｶﾞｲﾄﾞ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "全角カナと半角カナ",
+   "text": "ガイド",
+   "query": "ｶﾞｲﾄﾞ",
+   "terms": [
+    "ガイド"
+   ],
+   "normalized": "ガイド",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ガイド"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "結合用の濁点",
+   "text": "ガラス",
+   "query": "ガラ",
+   "terms": [
+    "ガラ"
+   ],
+   "normalized": "ガラス",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ガラ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "全角英数字",
+   "text": "全角ＡＢＣと Abc １２３",
+   "query": "abc 123",
+   "terms": [
+    "abc",
+    "123"
+   ],
+   "normalized": "全角abcと abc 123",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ＡＢＣ",
+      "Abc",
+      "１２３"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "全角の空白で語を分ける",
+   "text": "abc\nxyz",
+   "query": "ＡＢＣ　ＸＹＺ",
+   "terms": [
+    "abc",
+    "xyz"
+   ],
+   "normalized": "abc\nxyz",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "abc"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "xyz"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "丸数字",
+   "text": "①②",
+   "query": "1",
+   "terms": [
+    "1"
+   ],
+   "normalized": "12",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "合字 ffi",
+   "text": "oﬃce",
+   "query": "office",
+   "terms": [
+    "office"
+   ],
+   "normalized": "office",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "oﬃce"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "合字の一部",
+   "text": "oﬃce",
+   "query": "ice",
+   "terms": [
+    "ice"
+   ],
+   "normalized": "office",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬃce"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "合字 ff を 2 回",
+   "text": "ﬀ",
+   "query": "f",
+   "terms": [
+    "f"
+   ],
+   "normalized": "ff",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀ",
+      "ﬀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "㍿",
+   "text": "㍿と株式会社",
+   "query": "株式",
+   "terms": [
+    "株式"
+   ],
+   "normalized": "株式会社と株式会社",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "㍿",
+      "株式"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "大文字・小文字",
+   "text": "Hello WORLD",
+   "query": "hello world",
+   "terms": [
+    "hello",
+    "world"
+   ],
+   "normalized": "hello world",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Hello",
+      "WORLD"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "ギリシャ文字の語末のシグマ",
+   "text": "ΟΔΟΣ",
+   "query": "οδοσ",
+   "terms": [
+    "οδοσ"
+   ],
+   "normalized": "οδοσ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ΟΔΟΣ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "ドイツ語の ß",
+   "text": "Straße STRASSE",
+   "query": "straße",
+   "terms": [
+    "straße"
+   ],
+   "normalized": "straße strasse",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Straße"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "トルコ語の İ",
+   "text": "İstanbul",
+   "query": "i̇stanbul",
+   "terms": [
+    "i̇stanbul"
+   ],
+   "normalized": "i̇stanbul",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "İstanbul"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "AND 検索（両方の語）",
+   "text": "りんご\nみかん\nぶどう",
+   "query": "りんご ぶどう",
+   "terms": [
+    "りんご",
+    "ぶどう"
+   ],
+   "normalized": "りんご\nみかん\nぶどう",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "りんご"
+     ]
+    },
+    {
+     "line": 3,
+     "matched": [
+      "ぶどう"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "AND 検索（片方の語だけ）",
+   "text": "りんご\nみかん",
+   "query": "りんご ぶどう",
+   "terms": [
+    "りんご",
+    "ぶどう"
+   ],
+   "normalized": "りんご\nみかん",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "CRLF・単独 CR・LF の行番号",
+   "text": "a\r\nb\rc\nd x\r\n\r\nx",
+   "query": "x",
+   "terms": [
+    "x"
+   ],
+   "normalized": "a\r\nb\rc\nd x\r\n\r\nx",
+   "hit": true,
+   "lines": [
+    {
+     "line": 4,
+     "matched": [
+      "x"
+     ]
+    },
+    {
+     "line": 6,
+     "matched": [
+      "x"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "フロントマター",
+   "text": "---\ntags: [会議]\n---\n本文",
+   "query": "会議",
+   "terms": [
+    "会議"
+   ],
+   "normalized": "---\ntags: [会議]\n---\n本文",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "会議"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "結合文字の並べ替え",
+   "text": "à̕b",
+   "query": "à",
+   "terms": [
+    "à"
+   ],
+   "normalized": "à̕b",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "à̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "正準等価で順序の違う結合文字",
+   "text": "ậ",
+   "query": "ậ",
+   "terms": [
+    "ậ"
+   ],
+   "normalized": "ậ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ậ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "ハングルの字母",
+   "text": "각 한국",
+   "query": "각",
+   "terms": [
+    "각"
+   ],
+   "normalized": "각 한국",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "각"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "ハングルの音節と字母",
+   "text": "각",
+   "query": "각",
+   "terms": [
+    "각"
+   ],
+   "normalized": "각",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "각"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "サロゲートペア",
+   "text": "𠮷野家",
+   "query": "野",
+   "terms": [
+    "野"
+   ],
+   "normalized": "𠮷野家",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "野"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "同じ語を 2 回",
+   "text": "aa a",
+   "query": "a a",
+   "terms": [
+    "a",
+    "a"
+   ],
+   "normalized": "aa a",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "a",
+      "a",
+      "a",
+      "a",
+      "a",
+      "a"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "空の検索語",
+   "text": "abc",
+   "query": "  　 ",
+   "terms": [],
+   "normalized": "abc",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "U+FEFF で語を分ける（JavaScript の \\s）",
+   "text": "ab cd",
+   "query": "ab﻿cd",
+   "terms": [
+    "ab",
+    "cd"
+   ],
+   "normalized": "ab cd",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ab",
+      "cd"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "U+0085 では分けない",
+   "text": "abcd",
+   "query": "abcd",
+   "terms": [
+    "abcd"
+   ],
+   "normalized": "abcd",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "abcd"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "重なる一致",
+   "text": "aaaa",
+   "query": "aa",
+   "terms": [
+    "aa"
+   ],
+   "normalized": "aaaa",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "aa",
+      "aa"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "ypogegrammeni",
+   "text": "ᾳ ᾳ",
+   "query": "αι",
+   "terms": [
+    "αι"
+   ],
+   "normalized": "ᾳ ᾳ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 0",
+   "text": "\r\n〜ーᅡ𠮷ཱÅཱেकक",
+   "query": "क",
+   "terms": [
+    "क"
+   ],
+   "normalized": "\r\n〜ーᅡ𠮷ཱåཱেकक",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "क",
+      "क"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 1",
+   "text": "़ı゚ Aｱ𠮷ℌା゚～Σ①ｱᆨᄀAᄀ゙̂ﾟে",
+   "query": "़ı",
+   "terms": [
+    "़ı"
+   ],
+   "normalized": "़ı゚ aア𠮷hା゚~σ1アᆨᄀaᄀ゙゚̂ে",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "़ı゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 2",
+   "text": "ᄀıΣেｱ̂bΣ",
+   "query": "ǅ",
+   "terms": [
+    "dž"
+   ],
+   "normalized": "ᄀıσেア̂bσ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 3",
+   "text": "\ǹ𠮷ｆℌ",
+   "query": "　",
+   "terms": [],
+   "normalized": "\ǹ𠮷fh",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 4",
+   "text": "̀ーাｆक",
+   "query": "াｆ",
+   "terms": [
+    "াf"
+   ],
+   "normalized": "̀ーাfक",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ーাｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 5",
+   "text": "ིাେﬃ́𠮷가Å\n 1क̀ー﻿ｱ①bᄀ़",
+   "query": "́",
+   "terms": [
+    "́"
+   ],
+   "normalized": "ིাେffí𠮷가å\n 1क̀ー﻿ア1bᄀ़",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 6",
+   "text": "ｰｆ́Åकक़̀̀㍿ß़1",
+   "query": "1",
+   "terms": [
+    "1"
+   ],
+   "normalized": "ーf́åकक़̀̀株式会社ß़1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 7",
+   "text": "क़ｶßΣ\r\nß1Σᆨ ﬆ̣ͅ\r\nାक①ྀ̀İﾟ",
+   "query": "ྀ̀",
+   "terms": [
+    "ྀ̀"
+   ],
+   "normalized": "क़カßσ\r\nß1σᆨ sṭͅ\r\nାक1ྀ̀i゚̇",
+   "hit": true,
+   "lines": [
+    {
+     "line": 3,
+     "matched": [
+      "ྀ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 8",
+   "text": "ི～ℌ̕\r゙",
+   "query": "゙",
+   "terms": [
+    "゙"
+   ],
+   "normalized": "ི~h̕\r゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "゙"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 9",
+   "text": "ｱbｱﬃÅ﻿ー가Σक゙େ﻿",
+   "query": "क゙",
+   "terms": [
+    "क゙"
+   ],
+   "normalized": "アbアffiå﻿ー가σक゙େ﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क゙"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 10",
+   "text": "ﬃ～ÀﾞｆﬀZ①́ᆨーﬆ가ୗ\r",
+   "query": "À",
+   "terms": [
+    "à"
+   ],
+   "normalized": "ffi~à゙fffz1́ᆨーst가ୗ\r",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Àﾞ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 11",
+   "text": "ﬀ़\nﬁ़̀ᅡ̣각क़﻿Å가㍿́ ͅﾞ़",
+   "query": "ﬃ",
+   "terms": [
+    "ffi"
+   ],
+   "normalized": "ff़\nfì़ᅡ̣각क़﻿å가株式会社́ ़゙ͅ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 12",
+   "text": "𠮷ིı̈́̕ＦeﾞেＦｆＦİ𠮷𠮷カA゚େ　",
+   "query": "ｆﾟ̈́",
+   "terms": [
+    "f゚̈́"
+   ],
+   "normalized": "𠮷ིı̈́̕fe゙েfffi̇𠮷𠮷カa゚େ ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 13",
+   "text": "ﾞ\nⅫ　각̈́̀ıｰ̣́̕ｰ①Ⅻ",
+   "query": "́̕",
+   "terms": [
+    "́̕"
+   ],
+   "normalized": "゙\nxii 각̈́̀ıー̣́̕ー1xii",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ｰ̣́̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 14",
+   "text": "ͅーｱ① ς野ᆨςb각①각σ﻿ᄀ～ﬁ\n",
+   "query": "ﬀ ",
+   "terms": [
+    "ff"
+   ],
+   "normalized": "ͅーア1 ς野ᆨςb각1각σ﻿ᄀ~fi\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 15",
+   "text": "́ \r\nﾟ゙क़́σ𠮷̀①각ﬃﬁͅﾟｆ̣क़Åー ",
+   "query": "ﬃ",
+   "terms": [
+    "ffi"
+   ],
+   "normalized": "́ \r\n゚゙क़́σ𠮷̀1각ffifi゚ͅf̣क़åー ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﬃ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 16",
+   "text": "ে̀㍿Å각a﻿～가ﬆ̈́̈́İ\nℌେक़ー̀①각ﾟ﻿",
+   "query": "가\r\n",
+   "terms": [
+    "가"
+   ],
+   "normalized": "ে̀株式会社å각a﻿~가sẗ́̈́i̇\nhେक़ー̀1각゚﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "가"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 17",
+   "text": "େ̂ẹﬆͅßেéǅﾟ①ﬀ̕ ﾞİେﾞ",
+   "query": "　ｶ",
+   "terms": [
+    "カ"
+   ],
+   "normalized": "େ̂ẹstͅßেédž゚1ff̕ ゙i̇େ゙",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 18",
+   "text": "𠮷ﬁﬃୗା﻿ᄀ1ে〜ー각ßςℌ゚",
+   "query": "Å ᆨ",
+   "terms": [
+    "å",
+    "ᆨ"
+   ],
+   "normalized": "𠮷fiffiୗା﻿ᄀ1ে〜ー각ßςh゚",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 19",
+   "text": "ẹ́̂ﬆカ　াা゙ｶｰÅＦe野",
+   "query": "̣̂",
+   "terms": [
+    "̣̂"
+   ],
+   "normalized": "ẹ́̂stカ াা゙カーåfe野",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 20",
+   "text": "①ＦZℌাσ～Åßﬃﬀ̂ﬃ野b",
+   "query": "ﬃ",
+   "terms": [
+    "ffi"
+   ],
+   "normalized": "1fzhাσ~åßffiff̂ffi野b",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬃ",
+      "ﬃ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 21",
+   "text": "ᄀe゚া゚क़가 ①\nﾞﾟǅΣ㍿ß𠮷\nÅ \r\nୗς",
+   "query": "𠮷\nÅ",
+   "terms": [
+    "𠮷",
+    "å"
+   ],
+   "normalized": "ᄀe゚া゚क़가 1\n゙゚džσ株式会社ß𠮷\nå \r\nୗς",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "𠮷"
+     ]
+    },
+    {
+     "line": 3,
+     "matched": [
+      "Å"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 22",
+   "text": "ÅZ𠮷Åﾟིାéİﾞ野ﾞéͅｰ",
+   "query": "̣b",
+   "terms": [
+    "̣b"
+   ],
+   "normalized": "åz𠮷å゚ིାéi゙̇野゙éͅー",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 23",
+   "text": "İİｆାb",
+   "query": "İFାB",
+   "terms": [
+    "i̇fାb"
+   ],
+   "normalized": "i̇i̇fାb",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "İｆାb"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 24",
+   "text": "ୗ̀\nﾟガେÄ́ͅ\rकᅡ①　",
+   "query": "é",
+   "terms": [
+    "é"
+   ],
+   "normalized": "ୗ̀\n゚ガେä́ͅ\rकᅡ1 ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 25",
+   "text": "ାガྀ̣̣ςｶིéıéς̂ﬀི\r\nেｶ ",
+   "query": "カིÉ",
+   "terms": [
+    "カིé"
+   ],
+   "normalized": "ାガྀ̣̣ςカིéıéς̂ffི\r\nেカ ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｶིé"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 26",
+   "text": "ǅカେ﻿ི\nAＦßাᆨ",
+   "query": "　ﬃི",
+   "terms": [
+    "ffiི"
+   ],
+   "normalized": "džカେ﻿ི\nafßাᆨ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 27",
+   "text": "①̣𠮷ｰ̀ﾞﾟﬃb̂েbᅡ̕",
+   "query": "ー゙゚̀",
+   "terms": [
+    "ー゙゚̀"
+   ],
+   "normalized": "1̣𠮷ー゙゚̀ffib̂েbᅡ̕",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｰ̀ﾞﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 28",
+   "text": "Σྀ̕ᆨ\rǅ𠮷ﾞß̀̕～\r\nା̕ᄀﾞྀﬀ",
+   "query": "ﬀ",
+   "terms": [
+    "ff"
+   ],
+   "normalized": "σྀ̕ᆨ\rdž𠮷゙ß̀̕~\r\nା̕ᄀ゙ྀff",
+   "hit": true,
+   "lines": [
+    {
+     "line": 3,
+     "matched": [
+      "ﬀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 29",
+   "text": "ᅡΣÅÅ가野\n ̕ﾟ𠮷ｆ゚ß̕A゙ﾞ़̀क 　",
+   "query": "゙",
+   "terms": [
+    "゙"
+   ],
+   "normalized": "ᅡσåå가野\n ゚̕𠮷f゚ß̕à़゙゙क  ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "A゙ﾞ़̀",
+      "A゙ﾞ़̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 30",
+   "text": "Zｱ̀̕ガେ̈́ᄀカେི̣野ﾟাᅡ゙Åカཱガσ Å",
+   "query": "゚াᅡ",
+   "terms": [
+    "゚াᅡ"
+   ],
+   "normalized": "zア̀̕ガେ̈́ᄀカେི̣野゚াᅡ゙åカཱガσ å",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "野ﾟাᅡ゙"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 31",
+   "text": "AZ़゚ে　σＦﬁা",
+   "query": "Z़゚ে",
+   "terms": [
+    "z़゚ে"
+   ],
+   "normalized": "az़゚ে σffiা",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z़゚ে"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 32",
+   "text": "ᅡ野ﾞकÅ",
+   "query": "가",
+   "terms": [
+    "가"
+   ],
+   "normalized": "ᅡ野゙कå",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 33",
+   "text": "ガ～क㍿ℌbकÅ𠮷\r゙̈́",
+   "query": "ς̂野",
+   "terms": [
+    "ς̂野"
+   ],
+   "normalized": "ガ~क株式会社hbकå𠮷\r゙̈́",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 34",
+   "text": "𠮷eͅaｰ﻿゙aାｰྀｱﾟ〜각ｶıe〜ﾟ～",
+   "query": "EΙAー",
+   "terms": [
+    "eιaー"
+   ],
+   "normalized": "𠮷eͅaー﻿゙aାーྀア゚〜각カıe〜゚~",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 35",
+   "text": "ᄀ〜～া㍿Åི̕\r～\rେཱZß̀σୗାｱﬁﬁ",
+   "query": "㍿Åི",
+   "terms": [
+    "株式会社åི"
+   ],
+   "normalized": "ᄀ〜~া株式会社åི̕\r~\rେཱzß̀σୗାアfifi",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "㍿Åི̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 36",
+   "text": "́ıＦ ﬃ",
+   "query": " ﬃ",
+   "terms": [
+    "ffi"
+   ],
+   "normalized": "́ıf ffi",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬃ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 37",
+   "text": "ﬀb ̣野",
+   "query": "Ạﬃ",
+   "terms": [
+    "ạffi"
+   ],
+   "normalized": "ffb ̣野",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 38",
+   "text": "́éカガｰে",
+   "query": "ＦＦ",
+   "terms": [
+    "ff"
+   ],
+   "normalized": "́éカガーে",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 39",
+   "text": "Ⅻﾟ野̣̕ 가ガ़éା㍿カǅς\rｶıaıガ",
+   "query": "ୗ",
+   "terms": [
+    "ୗ"
+   ],
+   "normalized": "xii゚野̣̕ 가ガ़éା株式会社カdžς\rカıaıガ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 40",
+   "text": "েガAÅ\nक़\nᄀZ㍿～େཱक़\r",
+   "query": "Ｆｰ",
+   "terms": [
+    "fー"
+   ],
+   "normalized": "েガaå\nक़\nᄀz株式会社~େཱक़\r",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 41",
+   "text": "̣𠮷ｱ ｰÅͅ\r～ßaᄀ",
+   "query": "～ßaᄀ",
+   "terms": [
+    "~ßaᄀ"
+   ],
+   "normalized": "̣𠮷ア ーåͅ\r~ßaᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "～ßaᄀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 42",
+   "text": "゚ིᄀ　̀　ー1ǅୗ①Ⅻ\rAᅡς̕ß野野ーÅ",
+   "query": "゚ིᄀ",
+   "terms": [
+    "゚ིᄀ"
+   ],
+   "normalized": "゚ིᄀ ̀ ー1džୗ1xii\raᅡς̕ß野野ーå",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "゚ིᄀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 43",
+   "text": "゚ཱ\r\n ①σǅeZ\nक̣ͅ〜é",
+   "query": "eー̂",
+   "terms": [
+    "eー̂"
+   ],
+   "normalized": "゚ཱ\r\n 1σdžez\nक̣ͅ〜é",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 44",
+   "text": "ﬃकᄀﾟｰⅫ①̀Ⅻ﻿",
+   "query": "1̀",
+   "terms": [
+    "1̀"
+   ],
+   "normalized": "ffiकᄀ゚ーxii1̀xii﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 45",
+   "text": "̣ガᅡ゙̈́ℌ゚゚ｱｶı̕ß〜ﬆ゚̈́ZΣｆ野",
+   "query": "゚゚ｱｶ",
+   "terms": [
+    "゚゚アカ"
+   ],
+   "normalized": "̣ガᅡ゙̈́h゚゚アカı̕ß〜sẗ゚́zσf野",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ℌ゚゚ｱｶ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 46",
+   "text": "ﬁ̀̈́̕\r\nZé가ｱﬃᅡÅ〜ß́ᅡ①ﬁ",
+   "query": "ﬃᅡÅ",
+   "terms": [
+    "ffiᅡå"
+   ],
+   "normalized": "fì̈́̕\r\nzé가アffiᅡå〜ß́ᅡ1fi",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﬃᅡÅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 47",
+   "text": "େAｶ́①ᄀ ςﾟ",
+   "query": "ｶ́",
+   "terms": [
+    "カ́"
+   ],
+   "normalized": "େaカ́1ᄀ ς゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｶ́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 48",
+   "text": "〜ςেı\r\ǹི̀ı",
+   "query": "ς",
+   "terms": [
+    "ς"
+   ],
+   "normalized": "〜ςেı\r\ǹི̀ı",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ς"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 49",
+   "text": "ä́ς각ᄀς̈́েℌ",
+   "query": "ﬁA",
+   "terms": [
+    "fia"
+   ],
+   "normalized": "ä́ς각ᄀς̈́েh",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 50",
+   "text": "େΣ゙ﾞ①𠮷ZΣ\r\n㍿ା가ﬁ̈́カে",
+   "query": "㍿ା가ﬁ",
+   "terms": [
+    "株式会社ା가fi"
+   ],
+   "normalized": "େσ゙゙1𠮷zσ\r\n株式会社ା가fḯカে",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 51",
+   "text": "ᆨक़ﬃ\nﬃaeकǅཱ́̕कZ̀가̀̕ﾟেσ㍿़",
+   "query": "̂া",
+   "terms": [
+    "̂া"
+   ],
+   "normalized": "ᆨक़ffi\nffiaeकdžཱ́̕कz̀가゚̀̕েσ株式会社़",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 52",
+   "text": "ᆨℌİେςZ",
+   "query": "Z",
+   "terms": [
+    "z"
+   ],
+   "normalized": "ᆨhi̇େςz",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 53",
+   "text": "　\réǅﾟেßྀZ1𠮷ୗςᄀé ",
+   "query": "ͅक़",
+   "terms": [
+    "ͅक़"
+   ],
+   "normalized": " \rédž゚েßྀz1𠮷ୗςᄀé ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 54",
+   "text": "ｱ﻿़क़ཱ\rେς\rﾟ̂́ﾞᄀς",
+   "query": "\rେ",
+   "terms": [
+    "େ"
+   ],
+   "normalized": "ア﻿़क़ཱ\rେς\r゚゙̂́ᄀς",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "େ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 55",
+   "text": "ﾟᅡིͅାାı𠮷﻿ℌbﬃ\r\nｆ1ﬃﾟেୗﾟıı",
+   "query": "ΙାାI",
+   "terms": [
+    "ιାାi"
+   ],
+   "normalized": "゚ᅡིͅାାı𠮷﻿hbffi\r\nf1ffi゚েୗ゚ıı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 56",
+   "text": "ﬀbིσ각",
+   "query": "각",
+   "terms": [
+    "각"
+   ],
+   "normalized": "ffbིσ각",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "각"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 57",
+   "text": "ୗıक़ᄀᄀςǅཱᄀﬀୗ가ﾟ゙क़ཱİ",
+   "query": "゙",
+   "terms": [
+    "゙"
+   ],
+   "normalized": "ୗıक़ᄀᄀςdžཱᄀffୗ가゚゙क़ཱi̇",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "가ﾟ゙"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 58",
+   "text": "ᅡ〜Σᅡガﬃﬁ㍿େᅡ각̀̂̕ﾞ゙ıাୗ",
+   "query": "া",
+   "terms": [
+    "া"
+   ],
+   "normalized": "ᅡ〜σᅡガffifi株式会社େᅡ각゙゙̀̂̕ıাୗ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ıাୗ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 59",
+   "text": "ྀᄀ𠮷゚㍿～कⅫZΣｱe",
+   "query": "𠮷",
+   "terms": [
+    "𠮷"
+   ],
+   "normalized": "ྀᄀ𠮷゚株式会社~कxiizσアe",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "𠮷゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 60",
+   "text": "ＦｆΣﬃÅ̕ͅͅकÅΣ़\r\nσᅡﾞͅ\r\nb𠮷̕Ⅻ\rⅫ",
+   "query": "﻿゚𠮷",
+   "terms": [
+    "゚𠮷"
+   ],
+   "normalized": "ffσffiå̕ͅͅकåσ़\r\nσᅡ゙ͅ\r\nb𠮷̕xii\rxii",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 61",
+   "text": "　़ı़ﾟकｰﬆbℌÅeﬃ〜Ｆ̀각େ",
+   "query": "क",
+   "terms": [
+    "क"
+   ],
+   "normalized": " ़ı़゚कーstbhåeffi〜f̀각େ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 62",
+   "text": "a\r\nͅ𠮷\nΣ̀　ｶᆨᄀ　a",
+   "query": "a",
+   "terms": [
+    "a"
+   ],
+   "normalized": "a\r\nͅ𠮷\nσ̀ カᆨᄀ a",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "a"
+     ]
+    },
+    {
+     "line": 3,
+     "matched": [
+      "a"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 63",
+   "text": "ǅ゙ﬆÅ가ﬀकⅫ",
+   "query": "क",
+   "terms": [
+    "क"
+   ],
+   "normalized": "dž゙stå가ffकxii",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 64",
+   "text": "㍿ᄀı가σᆨ",
+   "query": "ı가",
+   "terms": [
+    "ı가"
+   ],
+   "normalized": "株式会社ᄀı가σᆨ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ı가"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 65",
+   "text": "ﬆྀℌᄀ㍿ﬃᄀ",
+   "query": "ྀℌᄀ",
+   "terms": [
+    "ྀhᄀ"
+   ],
+   "normalized": "stྀhᄀ株式会社ffiᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬆྀℌᄀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 66",
+   "text": "𠮷Ⅻ́ᆨAς가é〜̕ ",
+   "query": "ᄀ",
+   "terms": [
+    "ᄀ"
+   ],
+   "normalized": "𠮷xiíᆨaς가é〜̕ ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 67",
+   "text": "̣ୗéa～㍿ｶ ̣　eᄀ̀Aᆨｱﾟ㍿",
+   "query": "ᆨ",
+   "terms": [
+    "ᆨ"
+   ],
+   "normalized": "̣ୗéa~株式会社カ ̣ eᄀ̀aᆨア゚株式会社",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Aᆨ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 68",
+   "text": "ﾟ\nAガ ́㍿\r\n̂\r\ǹーẐ̈́",
+   "query": "Åﾞ",
+   "terms": [
+    "å゙"
+   ],
+   "normalized": "゚\naガ ́株式会社\r\n̂\r\ǹーẑ̈́",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 69",
+   "text": " ́カaｱガ़ー\rｶ̣1̕　〜゙",
+   "query": "ガ़ー",
+   "terms": [
+    "ガ़ー"
+   ],
+   "normalized": " ́カaアガ़ー\rカ̣1̕ 〜゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ガ़ー"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 70",
+   "text": "ẹǅÅᄀ𠮷कⅫཱß̕",
+   "query": "Ⅻཱ",
+   "terms": [
+    "xiiཱ"
+   ],
+   "normalized": "ẹdžåᄀ𠮷कxiiཱß̕",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Ⅻཱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 71",
+   "text": "aσ\r  \r\nİ野Σྀᆨ",
+   "query": "〜1",
+   "terms": [
+    "〜1"
+   ],
+   "normalized": "aσ\r  \r\ni̇野σྀᆨ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 72",
+   "text": "େ̂ᆨেᄀİー̈́İ\rྀͅーÅǅﾟ",
+   "query": "Ι",
+   "terms": [
+    "ι"
+   ],
+   "normalized": "େ̂ᆨেᄀi̇ー̈́i̇\rྀͅーådž゚",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 73",
+   "text": "़゚̂Å̂̈́̕େᆨﬁς゚①ﾟᆨྀ﻿〜",
+   "query": "﻿〜",
+   "terms": [
+    "〜"
+   ],
+   "normalized": "़゚̂å̂̈́̕େᆨfiς゚1゚ᆨྀ﻿〜",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "〜"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 74",
+   "text": "ﬆeﬁেི11ୗﾟ1ͅ",
+   "query": "ǅ①ᆨ",
+   "terms": [
+    "dž1ᆨ"
+   ],
+   "normalized": "stefiেི11ୗ゚1ͅ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 75",
+   "text": "ᄀͅ㍿각𠮷Å",
+   "query": "A",
+   "terms": [
+    "a"
+   ],
+   "normalized": "ᄀͅ株式会社각𠮷å",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 76",
+   "text": "̀ﾟ̀각\r\n",
+   "query": "\r",
+   "terms": [],
+   "normalized": "゚̀̀각\r\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 77",
+   "text": "゙ིﬀﾟ가\nーⅫA1ǅ़େıে①́ℌ가ﬀÅ",
+   "query": "ーXII",
+   "terms": [
+    "ーxii"
+   ],
+   "normalized": "゙ིff゚가\nーxiia1dž़େıে1́h가ffå",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ーⅫ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 78",
+   "text": "㍿゙bß゙ͅbAςÅ～̀ᅡक़́ー̕ℌ̂ZΣ",
+   "query": "ー̕",
+   "terms": [
+    "ー̕"
+   ],
+   "normalized": "株式会社゙bß゙ͅbaςå~̀ᅡक़́ー̕ĥzσ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ー̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 79",
+   "text": "ガｆᄀͅÅÅbﾟ ᅡ1〜ᄀक़ℌ゚େ́ᅡｶ",
+   "query": " ᅡ",
+   "terms": [
+    "ᅡ"
+   ],
+   "normalized": "ガfᄀͅååb゚ ᅡ1〜ᄀक़h゚େ́ᅡカ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      " ᅡ",
+      "େ́ᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 80",
+   "text": "Ｆ①゚ 　େǅᄀ　ﾟﾞ",
+   "query": "①",
+   "terms": [
+    "1"
+   ],
+   "normalized": "f1゚  େdžᄀ ゚゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 81",
+   "text": "ﬁﬀﾟ̈́ﾞ",
+   "query": "ﾟ",
+   "terms": [
+    "゚"
+   ],
+   "normalized": "fiff゚゙̈́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀﾟ̈́ﾞ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 82",
+   "text": "ｱ각ᄀ　𠮷野াﬃୗﾟ　ྀक़ﾟﾞ ",
+   "query": "ﾞ ",
+   "terms": [
+    "゙"
+   ],
+   "normalized": "ア각ᄀ 𠮷野াffiୗ゚ ྀक़゚゙ ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क़ﾟﾞ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 83",
+   "text": "ᄀǅ̀Σｆ 𠮷～ᄀß Ｆᆨ\rｱZa1ı",
+   "query": "̀",
+   "terms": [
+    "̀"
+   ],
+   "normalized": "ᄀdž̀σf 𠮷~ᄀß fᆨ\rアza1ı",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ǅ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 84",
+   "text": "𠮷া①㍿①éᄀ野ཱーাୗᆨﬁ̕েｰℌᄀ\r𠮷ﾞ",
+   "query": "ーাୗᆨ",
+   "terms": [
+    "ーাୗᆨ"
+   ],
+   "normalized": "𠮷া1株式会社1éᄀ野ཱーাୗᆨfi̕েーhᄀ\r𠮷゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ーাୗᆨ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 85",
+   "text": "ﾟıｱཱͅς〜　ାß각ßｶ\r",
+   "query": "ে̕ﾟ",
+   "terms": [
+    "ে゚̕"
+   ],
+   "normalized": "゚ıアཱͅς〜 ାß각ßカ\r",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 86",
+   "text": "ｱｆक　ᄀℌσାℌéাﬀে़ིᄀ〜ﬁཱི̂ǅ",
+   "query": "〜",
+   "terms": [
+    "〜"
+   ],
+   "normalized": "アfक ᄀhσାhéাffে़ིᄀ〜fîཱིdž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "〜"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 87",
+   "text": "ﾟ野﻿াⅫﬃ가ﬀ　",
+   "query": "FF　",
+   "terms": [
+    "ff"
+   ],
+   "normalized": "゚野﻿াxiiffi가ff ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬃ",
+      "ﬀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 88",
+   "text": "゚ིﬁ각ཱᆨ ｆ﻿̈́ℌΣ़क़㍿\réǅାｶ〜ི",
+   "query": "σི",
+   "terms": [
+    "σི"
+   ],
+   "normalized": "゚ིfi각ཱᆨ f﻿̈́hσ़क़株式会社\rédžାカ〜ི",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 89",
+   "text": "ା～ା1①া̀ᄀ̀Åাıୗ ς\n가̣Ⅻ각\n각",
+   "query": "가",
+   "terms": [
+    "가"
+   ],
+   "normalized": "ା~ା11া̀ᄀ̀åাıୗ ς\n가̣xii각\n각",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "가̣"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 90",
+   "text": "①bｱ̈́\r\n각\nᅡ﻿̕େাｱカ각̀𠮷ে ̂̂̀Ⅻ",
+   "query": "①b",
+   "terms": [
+    "1b"
+   ],
+   "normalized": "1bア̈́\r\n각\nᅡ﻿̕େাアカ각̀𠮷ে ̂̂̀xii",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①b"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 91",
+   "text": "Å़̂ßZ\n̈́",
+   "query": "Z\n̈́",
+   "terms": [
+    "z",
+    "̈́"
+   ],
+   "normalized": "å़̂ßz\n̈́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 92",
+   "text": "େ́　ﾞbᆨZା𠮷ガσ野Aেक",
+   "query": "ে̕",
+   "terms": [
+    "ে̕"
+   ],
+   "normalized": "େ́ ゙bᆨzା𠮷ガσ野aেक",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 93",
+   "text": "\n̕\r̈́1ྀে①ｱ\rୗー﻿ཱ̂～ᄀ1ﬆ",
+   "query": "ୗ",
+   "terms": [
+    "ୗ"
+   ],
+   "normalized": "\n̕\r̈́1ྀে1ア\rୗー﻿ཱ̂~ᄀ1st",
+   "hit": true,
+   "lines": [
+    {
+     "line": 4,
+     "matched": [
+      "ୗ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 94",
+   "text": "ᅡḅིི̈́  ς1ୗ̂ﬃ̀㍿ା゙ᅡ",
+   "query": "ི  ",
+   "terms": [
+    "ི"
+   ],
+   "normalized": "ᅡḅིི̈́  ς1ୗ̂ffì株式会社ା゙ᅡ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ḅིི̈́",
+      "ḅིི̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 95",
+   "text": " AﬀﬃZ1σཱ̈́Åﾟᆨͅেé〜ﾟ ゙̂াｱ",
+   "query": "゙",
+   "terms": [
+    "゙"
+   ],
+   "normalized": " affffiz1σཱ̈́å゚ᆨͅেé〜゚ ゙̂াア",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      " ゙̂া"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 96",
+   "text": "゚﻿ﬃেǅﾞﾞÅ̈́कÅୗ ̂ﾞı",
+   "query": "ི",
+   "terms": [
+    "ི"
+   ],
+   "normalized": "゚﻿ffiেdž゙゙å̈́कåୗ ゙̂ı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 97",
+   "text": "ାིéé\ne",
+   "query": "É",
+   "terms": [
+    "é"
+   ],
+   "normalized": "ାིéé\ne",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "é",
+      "é"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 98",
+   "text": "aেﬀ\r\nıâ゚ı\r\n 1ｰZς\r\n",
+   "query": "1",
+   "terms": [
+    "1"
+   ],
+   "normalized": "aেff\r\nıâ゚ı\r\n 1ーzς\r\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 3,
+     "matched": [
+      "1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 99",
+   "text": "\r\n̕éｆ\rΣে가σςσﬁͅıﬆ",
+   "query": " ǅା",
+   "terms": [
+    "džା"
+   ],
+   "normalized": "\r\n̕éf\rσে가σςσfiͅıst",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 100",
+   "text": "ｶééᆨ\r\nŹﬁᆨ̀Aା゙̈́Σͅςक़①́েⅫͅ",
+   "query": "ςक़①́",
+   "terms": [
+    "ςक़1́"
+   ],
+   "normalized": "カééᆨ\r\nźfiᆨ̀aା゙̈́σͅςक़1́েxiiͅ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ςक़①́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 101",
+   "text": "क़　̣ᆨǅ़ｆཱｱΣ\r\nཱᅡ̣ﬃ̀",
+   "query": "b̀",
+   "terms": [
+    "b̀"
+   ],
+   "normalized": "क़ ̣ᆨdž़fཱアσ\r\nཱᅡ̣ffì",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 102",
+   "text": "カ゚েｰAǅΣ𠮷ｰガ̀〜　σ①゚①̀Å",
+   "query": "ﾟー",
+   "terms": [
+    "゚ー"
+   ],
+   "normalized": "カ゚েーadžσ𠮷ーガ̀〜 σ1゚1̀å",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 103",
+   "text": "野ᄀİｆÅ㍿ AΣﾞＦᅡ ー̂Aେ",
+   "query": "ᄀİｆ",
+   "terms": [
+    "ᄀi̇f"
+   ],
+   "normalized": "野ᄀi̇få株式会社 aσ゙fᅡ ー̂aେ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ᄀİｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 104",
+   "text": "　カéℌ～゙\rℌﬁ𠮷𠮷　～\r\n 1Å",
+   "query": "゙\rﬀ",
+   "terms": [
+    "゙",
+    "ff"
+   ],
+   "normalized": " カéh~゙\rhfi𠮷𠮷 ~\r\n 1å",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 105",
+   "text": "̀ｶﾟﬆーୗＦḅ가～Åᄀ",
+   "query": "̀カ゚ST",
+   "terms": [
+    "̀カ゚st"
+   ],
+   "normalized": "̀カ゚stーୗfḅ가~åᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "̀ｶﾟﬆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 106",
+   "text": "A각ｶﬆ각ςक가̀̕क़AﾟÅ野େı",
+   "query": "ে̈́",
+   "terms": [
+    "ে̈́"
+   ],
+   "normalized": "a각カst각ςक가̀̕क़a゚å野େı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 107",
+   "text": "ྀ̀ｆ\r\nß𠮷각़́ς각ᆨেﾟⅫ゙1゚ÅÅ",
+   "query": "İ",
+   "terms": [
+    "i̇"
+   ],
+   "normalized": "ྀ̀f\r\nß𠮷각़́ς각ᆨে゚xii゙1゚åå",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 108",
+   "text": "̈́～野ς\n　ﬃাक़̀σＦᄀི̀োbⅫི ｶZে",
+   "query": "াक़̀",
+   "terms": [
+    "াक़̀"
+   ],
+   "normalized": "̈́~野ς\n ffiাक़̀σfᄀི̀োbxiiི カzে",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﬃাक़̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 109",
+   "text": "Z㍿①㍿ে̣ᆨİﾟྀ ﾟᄀ\r\nﬃıͅ﻿",
+   "query": "㍿",
+   "terms": [
+    "株式会社"
+   ],
+   "normalized": "z株式会社1株式会社ে̣ᆨi゚ྀ̇ ゚ᄀ\r\nffiıͅ﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "㍿",
+      "㍿"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 110",
+   "text": "ི̂̕𠮷Å㍿́〜ᅡᄀA゚",
+   "query": "Σİ",
+   "terms": [
+    "σi̇"
+   ],
+   "normalized": "ི̂̕𠮷å株式会社́〜ᅡᄀa゚",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 111",
+   "text": "aﬆ\nᄀÅＦﾟে　େAıིカⅫAｱǅᄀA ﾟ",
+   "query": "ᄀA ゚",
+   "terms": [
+    "ᄀa",
+    "゚"
+   ],
+   "normalized": "ast\nᄀåf゚ে େaıིカxiiaアdžᄀa ゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ᄀA",
+      "Ｆﾟ",
+      " ﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 112",
+   "text": "ﾟ①Ｆ゙াकℌ﻿〜〜Ⅻﬀ\r",
+   "query": "\r",
+   "terms": [],
+   "normalized": "゚1f゙াकh﻿〜〜xiiff\r",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 113",
+   "text": "ྀÅÅ゚각ı가σｆﬁ① ཱAÅ野क़̀ﬃ",
+   "query": "",
+   "terms": [
+    ""
+   ],
+   "normalized": "ྀåå゚각ı가σffi1 ཱaå野क़̀ffi",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      ""
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 114",
+   "text": "̕Å ﬁིｰཱ가ℌ́ Ⅻ̀𠮷ﬃカİA〜",
+   "query": "̕क़क",
+   "terms": [
+    "̕क़क"
+   ],
+   "normalized": "̕å fiིーཱ가h́ xiì𠮷ffiカi̇a〜",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 115",
+   "text": "カ\nıིıßﬆᄀﬃ",
+   "query": "ｱে",
+   "terms": [
+    "アে"
+   ],
+   "normalized": "カ\nıིıßstᄀffi",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 116",
+   "text": "ﾞÅ゙AｱᅡÅAＦ़̣ᅡ\r\n̈́େ́𠮷각̕ÅÅ",
+   "query": "Å",
+   "terms": [
+    "å"
+   ],
+   "normalized": "゙å゙aアᅡåaf़̣ᅡ\r\n̈́େ́𠮷각̕åå",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Å゙",
+      "Å"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "Å",
+      "Å"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 117",
+   "text": "ｆཱİᅡÅཱ〜゙σ가",
+   "query": "σ",
+   "terms": [
+    "σ"
+   ],
+   "normalized": "fཱi̇ᅡåཱ〜゙σ가",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "σ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 118",
+   "text": "カା\nﾞେℌ̀क़क़Σ̀﻿",
+   "query": "\n゙େ",
+   "terms": [
+    "゙େ"
+   ],
+   "normalized": "カା\n゙େh̀क़क़σ̀﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﾞେ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 119",
+   "text": "ᄀྀ̣ｆｰﾟ㍿ﬃΣ̣İ ୗＦÅ゚ͅ",
+   "query": "क각",
+   "terms": [
+    "क각"
+   ],
+   "normalized": "ᄀྀ̣fー゚株式会社ffiσ̣i̇ ୗfå゚ͅ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 120",
+   "text": "é़カﬃकa각ﾟİ①̣〜ᆨ𠮷ᅡÅｰ〜ᄀ㍿ﬁᄀ1b",
+   "query": "〜",
+   "terms": [
+    "〜"
+   ],
+   "normalized": "é़カffiकa각゚i̇1̣〜ᆨ𠮷ᅡåー〜ᄀ株式会社fiᄀ1b",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "〜ᆨ",
+      "〜"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 121",
+   "text": "̀Ｆ̂ßＦカ़éେﬃ̂Ｆक़゙ା각ǅςﬀﾟ野",
+   "query": "ÅÅ",
+   "terms": [
+    "åå"
+   ],
+   "normalized": "̀f̂ßfカ़éେffîfक़゙ା각džςff゚野",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 122",
+   "text": "カßẒ̂báıིAͅßﬆཱͅ①〜",
+   "query": "カSS",
+   "terms": [
+    "カss"
+   ],
+   "normalized": "カßẓ̂báıིaͅßstཱͅ1〜",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 123",
+   "text": "ାﾞガーカbାﾞ゚①éℌ̀\nーﬆᄀ",
+   "query": "1ÉH",
+   "terms": [
+    "1éh"
+   ],
+   "normalized": "ା゙ガーカbା゙゚1éh̀\nーstᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①éℌ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 124",
+   "text": " াྀ﻿ﾞᄀାﬆσཱ",
+   "query": "াྀ",
+   "terms": [
+    "াྀ"
+   ],
+   "normalized": " াྀ﻿゙ᄀାstσཱ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      " াྀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 125",
+   "text": "～éﬁྀে𠮷Aᅡﾞ　각각ǅ　া",
+   "query": "　া",
+   "terms": [
+    "া"
+   ],
+   "normalized": "~éfiྀে𠮷aᅡ゙ 각각dž া",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "　া"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 126",
+   "text": "ﾞℌÅｶAıǅⅫେᄀི̂́̕ᅡ̂",
+   "query": "ི̂́̕",
+   "terms": [
+    "ི̂́̕"
+   ],
+   "normalized": "゙håカaıdžxiiେᄀི̂́̕ᅡ̂",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ᄀི̂́̕ᅡ̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 127",
+   "text": "ﬁｱςｰᄀς̈́e\n̈́Å̀1Σ ",
+   "query": "ﬆୗ",
+   "terms": [
+    "stୗ"
+   ],
+   "normalized": "fiアςーᄀς̈́e\n̈́å̀1σ ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 128",
+   "text": "ﾞbǅ̀Å①ﾟ̕ガᄀσ〜　",
+   "query": "Å①ﾟ",
+   "terms": [
+    "å1゚"
+   ],
+   "normalized": "゙bdž̀å1゚̕ガᄀσ〜 ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Å①ﾟ̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 129",
+   "text": " Σᄀaガི",
+   "query": " Σ",
+   "terms": [
+    "σ"
+   ],
+   "normalized": " σᄀaガི",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Σ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 130",
+   "text": "ାÅﬃୗe",
+   "query": "ÅFFI",
+   "terms": [
+    "åffi"
+   ],
+   "normalized": "ାåffiୗe",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Åﬃୗ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 131",
+   "text": "̀̀\r\rकᆨ̣ୗ",
+   "query": "̀",
+   "terms": [
+    "̀"
+   ],
+   "normalized": "̀̀\r\rकᆨ̣ୗ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "̀̀",
+      "̀̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 132",
+   "text": "ᅡΣᄀ̀\r①ıİーେﬁーୗ",
+   "query": "ﾟक",
+   "terms": [
+    "゚क"
+   ],
+   "normalized": "ᅡσᄀ̀\r1ıi̇ーେfiーୗ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 133",
+   "text": "́1ͅeﾟ़",
+   "query": "eﾟ",
+   "terms": [
+    "e゚"
+   ],
+   "normalized": "́1ͅe़゚",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 134",
+   "text": "ཱＦ1ﬃ①कｱ़bᅡ゚ﬆ～゙ᄀⅫ1क़ｶ\r\nেﬆ",
+   "query": "1FFI",
+   "terms": [
+    "1ffi"
+   ],
+   "normalized": "ཱf1ffi1कア़bᅡ゚st~゙ᄀxii1क़カ\r\nেst",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "1ﬃ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 135",
+   "text": "ে\nZୗǅﾟẹ̕野野ାℌ",
+   "query": "゚E",
+   "terms": [
+    "゚e"
+   ],
+   "normalized": "ে\nzୗdž゚ẹ̕野野ାh",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 136",
+   "text": "ｶ़野aक̀〜Ｆ각ୗ𠮷",
+   "query": "ǅA゚",
+   "terms": [
+    "dža゚"
+   ],
+   "normalized": "カ़野aक̀〜f각ୗ𠮷",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 137",
+   "text": "ାｰ\nཱﬀ1कେｶ़〜",
+   "query": "カ़",
+   "terms": [
+    "カ़"
+   ],
+   "normalized": "ାー\nཱff1कେカ़〜",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ｶ़"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 138",
+   "text": "①カ̀\r\ǹｶﾟーᅡﾟ𠮷𠮷 ",
+   "query": "̀ｶﾟ",
+   "terms": [
+    "̀カ゚"
+   ],
+   "normalized": "1カ̀\r\ǹカ゚ーᅡ゚𠮷𠮷 ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "̀ｶﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 139",
+   "text": "㍿﻿ᆨﬃ̕\n\n",
+   "query": "\n",
+   "terms": [],
+   "normalized": "株式会社﻿ᆨffi̕\n\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 140",
+   "text": "e ～ｶིΣ",
+   "query": " ～ｶ",
+   "terms": [
+    "~カ"
+   ],
+   "normalized": "e ~カིσ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "～ｶི"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 141",
+   "text": "㍿〜ཱﬆ①ͅＦक़  ｰ",
+   "query": "㍿",
+   "terms": [
+    "株式会社"
+   ],
+   "normalized": "株式会社〜ཱst1ͅfक़  ー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "㍿"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 142",
+   "text": "ﬆ\r\nÅｶςেା각̀ﾞୗσᄀ́ାİ",
+   "query": "ﾞᅡ̣",
+   "terms": [
+    "゙ᅡ̣"
+   ],
+   "normalized": "st\r\nåカςেା각゙̀ୗσᄀ́ାi̇",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 143",
+   "text": "\ṛﬃ　 〜ﾞカÅa①́େ①Zカা",
+   "query": "a①́େ",
+   "terms": [
+    "a1́େ"
+   ],
+   "normalized": "\ṛffi  〜゙カåa1́େ1zカা",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "a①́େ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 144",
+   "text": "ﾟßZZｰୗ̀ZｶｱⅫℌ̈́েß̕㍿Ⅻカ",
+   "query": "Z",
+   "terms": [
+    "z"
+   ],
+   "normalized": "゚ßzzーୗ̀zカアxiiḧ́েß̕株式会社xiiカ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 145",
+   "text": "\nﬃ́ℌᅡℌeﬃ각ᆨⅫେେ﻿̂́",
+   "query": "େ﻿̂́",
+   "terms": [
+    "େ",
+    "̂́"
+   ],
+   "normalized": "\nffíhᅡheffi각ᆨxiiେେ﻿̂́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "େ",
+      "େ",
+      "﻿̂́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 146",
+   "text": "゙େı가ー 〜क़́ୗ̈́ͅ",
+   "query": "ı",
+   "terms": [
+    "ı"
+   ],
+   "normalized": "゙େı가ー 〜क़́ୗ̈́ͅ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ı"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 147",
+   "text": "ςÅZྀ̀Ｆ̈́ßeাﾟ゚\nßｰ̕각̈́",
+   "query": "Zྀ̀Ｆ",
+   "terms": [
+    "zྀ̀f"
+   ],
+   "normalized": "ςåzྀ̀f̈́ßeা゚゚\nßー̕각̈́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Zྀ̀Ｆ̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 148",
+   "text": "େeक～～野ー AガྀᆨÅⅫｶकﬃᅡ1Σྀ﻿Z",
+   "query": "Å",
+   "terms": [
+    "å"
+   ],
+   "normalized": "େeक~~野ー aガྀᆨåxiiカकffiᅡ1σྀ﻿z",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Å"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 149",
+   "text": "̂ ᅡ゙ﬀ〜゚A ﾞｶ野㍿େ㍿̀ ー",
+   "query": "ー",
+   "terms": [
+    "ー"
+   ],
+   "normalized": "̂ ᅡ゙ff〜゚a ゙カ野株式会社େ株式会社̀ ー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ー"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 150",
+   "text": "ାßͅⅫ゙野ାक़ﬀᆨ①ཱ̕ǅ\nᄀིﾞ",
+   "query": "ᄀ",
+   "terms": [
+    "ᄀ"
+   ],
+   "normalized": "ାßͅxii゙野ାक़ffᆨ1ཱ̕dž\nᄀ゙ི",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ᄀིﾞ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 151",
+   "text": "ᄀカ̀가ς\n゚ାᄀ野ᆨσ́ｶ野कıÅｆ",
+   "query": "ାᄀ野ᆨ",
+   "terms": [
+    "ାᄀ野ᆨ"
+   ],
+   "normalized": "ᄀカ̀가ς\n゚ାᄀ野ᆨσ́カ野कıåf",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "゚ାᄀ野ᆨ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 152",
+   "text": "Åাıक Σা﻿ﾞÅ",
+   "query": "﻿゙Å",
+   "terms": [
+    "゙å"
+   ],
+   "normalized": "åাıक σা﻿゙å",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "﻿ﾞÅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 153",
+   "text": "େᆨ̂ﾞﾟͅাＦ ୗÅﾞ́　\n̂a﻿̀",
+   "query": "　\n̂",
+   "terms": [
+    "̂"
+   ],
+   "normalized": "େᆨ゙゚̂ͅাf ୗǻ゙ \n̂a﻿̀",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "େᆨ̂ﾞﾟͅা"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 154",
+   "text": "̈́가̀ﬆྀ　각Ⅻ가〜ﾟa각ﬁͅİーÅ\rﾞकb",
+   "query": "ﬆྀ　각",
+   "terms": [
+    "stྀ",
+    "각"
+   ],
+   "normalized": "̈́가̀stྀ 각xii가〜゚a각fiͅi̇ーå\r゙कb",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬆྀ",
+      "각",
+      "각"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 155",
+   "text": "́ͅıİ ｱ゚ᄀéে\r\nß ᆨᆨ̀ßﬆéﾞ",
+   "query": " ᆨ",
+   "terms": [
+    "ᆨ"
+   ],
+   "normalized": "́ͅıi̇ ア゚ᄀéে\r\nß ᆨᆨ̀ßsté゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      " ᆨᆨ̀",
+      " ᆨᆨ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 156",
+   "text": "ཱﬃ ཱZーﾟÅⅫ\r\nǅﾟǅ̈́각ﾟÅ",
+   "query": "́̕ᆨ",
+   "terms": [
+    "́̕ᆨ"
+   ],
+   "normalized": "ཱffi ཱzー゚åxii\r\ndž゚dž̈́각゚å",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 157",
+   "text": "ᄀୗᅡｰ́ﬆ゚ﬁ",
+   "query": "ᅡー́ST",
+   "terms": [
+    "ᅡー́st"
+   ],
+   "normalized": "ᄀୗᅡー́st゚fi",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ᄀୗᅡｰ́ﬆ゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 158",
+   "text": "1େᄀᄀ1াͅୗ़\n",
+   "query": "াΙ",
+   "terms": [
+    "াι"
+   ],
+   "normalized": "1େᄀᄀ1াͅୗ़\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 159",
+   "text": "ﬃাｆǅaềeZZ",
+   "query": "Z",
+   "terms": [
+    "z"
+   ],
+   "normalized": "ffiাfdžaềezz",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z",
+      "Z"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 160",
+   "text": "़eͅﬀﾟାཱ ﻿b～ｰ각1野Z̈́",
+   "query": "Z̈́",
+   "terms": [
+    "z̈́"
+   ],
+   "normalized": "़eͅff゚ାཱ ﻿b~ー각1野z̈́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 161",
+   "text": "ıｱ　①1क〜ᆨﬃ़Σ̀ᄀᄀΣ～ ̣eカİ",
+   "query": "क〜",
+   "terms": [
+    "क〜"
+   ],
+   "normalized": "ıア 11क〜ᆨffi़σ̀ᄀᄀσ~ ̣eカi̇",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क〜ᆨ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 162",
+   "text": "ིé̕ǅﬁ～ßᆨı1",
+   "query": "É̕DŽ",
+   "terms": [
+    "é̕dž"
+   ],
+   "normalized": "ིé̕džfi~ßᆨı1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "é̕ǅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 163",
+   "text": "ﾟ ｰﬃᆨﬁ̣ZςｰＦ̈́̕가̈́ͅＦǅeℌ ",
+   "query": "̣Zς",
+   "terms": [
+    "̣zς"
+   ],
+   "normalized": "゚ ーffiᆨfịzςーf̈́̕가̈́ͅfdžeh ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 164",
+   "text": "㍿가カᅡ ାǅｰᆨ",
+   "query": "カᅡ",
+   "terms": [
+    "カᅡ"
+   ],
+   "normalized": "株式会社가カᅡ ାdžーᆨ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "カᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 165",
+   "text": "İ\nⅫͅÅÅᄀͅﬁı",
+   "query": "ÅÅᄀΙ",
+   "terms": [
+    "ååᄀι"
+   ],
+   "normalized": "i̇\nxiiͅååᄀͅfiı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 166",
+   "text": "～ﬁⅫ ı\r\nＦ～̕ﬁྀা　σ～ཱ̀ᄀＦｱ",
+   "query": "\nＦ",
+   "terms": [
+    "f"
+   ],
+   "normalized": "~fixii ı\r\nf~̕fiྀা σ~ཱ̀ᄀfア",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬁ"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "Ｆ",
+      "ﬁྀা",
+      "Ｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 167",
+   "text": "ﬃིྀে각ǅ",
+   "query": "ྀে각ǅ",
+   "terms": [
+    "ྀে각dž"
+   ],
+   "normalized": "ffiིྀে각dž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬃིྀে각ǅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 168",
+   "text": " 1েｱカᆨℌ",
+   "query": "ﬆ𠮷 ",
+   "terms": [
+    "st𠮷"
+   ],
+   "normalized": " 1েアカᆨh",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 169",
+   "text": "́ﬃéσ̀ℌｶﬆ가ྀZେﾟᄀ1\n 〜カⅫ가ୗ﻿",
+   "query": "～Aℌ",
+   "terms": [
+    "~ah"
+   ],
+   "normalized": "́ffiéσ̀hカst가ྀzେ゚ᄀ1\n 〜カxii가ୗ﻿",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 170",
+   "text": "ǅ゚ZｰﬁA゚ﾟͅÅᄀǅe각́eZǅ",
+   "query": "FIA゚゚",
+   "terms": [
+    "fia゚゚"
+   ],
+   "normalized": "dž゚zーfia゚゚ͅåᄀdže각́ezdž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬁA゚ﾟͅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 171",
+   "text": "ােＦé́～ﾟσéZﾟ",
+   "query": "́～ﾟΣ",
+   "terms": [
+    "́~゚σ"
+   ],
+   "normalized": "ােfé́~゚σéz゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "é́～ﾟσ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 172",
+   "text": "ß̂Åᅡେ゙ཱＦ",
+   "query": "゙F",
+   "terms": [
+    "゙f"
+   ],
+   "normalized": "ß̂åᅡେ゙ཱf",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 173",
+   "text": "́̂େÅ각Σ゚ིﾟᄀक㍿ﾟZ1ℌেー𠮷াς",
+   "query": "େÅ",
+   "terms": [
+    "େå"
+   ],
+   "normalized": "́̂େå각σ゚゚ིᄀक株式会社゚z1hেー𠮷াς",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "େÅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 174",
+   "text": "ᆨＦ𠮷ℌིガｆｰßཱ",
+   "query": "𠮷ℌིガ",
+   "terms": [
+    "𠮷hིガ"
+   ],
+   "normalized": "ᆨf𠮷hིガfーßཱ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "𠮷ℌིガ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 175",
+   "text": "\r\nℌᄀ A",
+   "query": "A",
+   "terms": [
+    "a"
+   ],
+   "normalized": "\r\nhᄀ a",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "A"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 176",
+   "text": "ßーガaeΣ゙ｶﾞ\n\r\nıﾞσ가कーི",
+   "query": "Ⅻ",
+   "terms": [
+    "xii"
+   ],
+   "normalized": "ßーガaeσ゙ガ\n\r\nı゙σ가कーི",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 177",
+   "text": "ﬁ́각\r\n㍿ｰ゚ﬁΣ㍿ガbカﬀ",
+   "query": "FÍ각\r",
+   "terms": [
+    "fí각"
+   ],
+   "normalized": "fí각\r\n株式会社ー゚fiσ株式会社ガbカff",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬁ́각"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 178",
+   "text": "㍿ା　\n野 ୗÅା゙ガZ㍿ﾟÅ̀ᆨℌσ̂Ⅻ가େে",
+   "query": "σ̂",
+   "terms": [
+    "σ̂"
+   ],
+   "normalized": "株式会社ା \n野 ୗåା゙ガz株式会社゚å̀ᆨhσ̂xii가େে",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "σ̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 179",
+   "text": "ｰﾞकeΣ각ᅡ",
+   "query": "E",
+   "terms": [
+    "e"
+   ],
+   "normalized": "ー゙कeσ각ᅡ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "e"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 180",
+   "text": "Z\r\naᆨⅫक़़ིᆨ",
+   "query": "া𠮷",
+   "terms": [
+    "া𠮷"
+   ],
+   "normalized": "z\r\naᆨxiiक़़ིᆨ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 181",
+   "text": "ᄀ İͅ〜",
+   "query": "İΙ〜",
+   "terms": [
+    "i̇ι〜"
+   ],
+   "normalized": "ᄀ i̇ͅ〜",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 182",
+   "text": "Aक～Åﾟbς\rཱ ı̕",
+   "query": "क～Åﾟ",
+   "terms": [
+    "क~å゚"
+   ],
+   "normalized": "aक~å゚bς\rཱ ı̕",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क～Åﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 183",
+   "text": "़̕Zςaﬃﬆｆｆ𠮷ﾞı",
+   "query": "a",
+   "terms": [
+    "a"
+   ],
+   "normalized": "़̕zςaffistff𠮷゙ı",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "a"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 184",
+   "text": "ཱｆᅡ가ྀǅﾟ각̣",
+   "query": "ｱ",
+   "terms": [
+    "ア"
+   ],
+   "normalized": "ཱfᅡ가ྀdž゚각̣",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 185",
+   "text": "aー﻿ｰྀ각़ͅ\r\nᅡﾞ〜 ı Å़İᅡ \r",
+   "query": "゚",
+   "terms": [
+    "゚"
+   ],
+   "normalized": "aー﻿ーྀ각़ͅ\r\nᅡ゙〜 ı å़i̇ᅡ \r",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 186",
+   "text": "ςéⅫﬁÅ①ͅΣাσ1ｆA﻿া〜゙",
+   "query": "〜",
+   "terms": [
+    "〜"
+   ],
+   "normalized": "ςéxiifiå1ͅσাσ1fa﻿া〜゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "〜゙"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 187",
+   "text": "ᅡıᄀß가각ᄀ̂Aक़ıÅｆ",
+   "query": "A",
+   "terms": [
+    "a"
+   ],
+   "normalized": "ᅡıᄀß가각ᄀ̂aक़ıåf",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "A"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 188",
+   "text": "Ｆୗｱǅı",
+   "query": "Ｆ",
+   "terms": [
+    "f"
+   ],
+   "normalized": "fୗアdžı",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Ｆୗ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 189",
+   "text": "क～ÅΣÅﬀ़̈́～ς AZ",
+   "query": "～ÅΣÅ",
+   "terms": [
+    "~åσå"
+   ],
+   "normalized": "क~åσåff़̈́~ς az",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "～ÅΣÅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 190",
+   "text": "\nཱﬆྀ　̀ে़゚ᄀक̀",
+   "query": "ে",
+   "terms": [
+    "ে"
+   ],
+   "normalized": "\nཱstྀ ̀ে़゚ᄀक̀",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ে़゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 191",
+   "text": "́ﬀİİςͅᄀ゙カ́ﬀ﻿ςᆨℌ",
+   "query": "ᆨℌ",
+   "terms": [
+    "ᆨh"
+   ],
+   "normalized": "́ffi̇i̇ςͅᄀ゙カ́ff﻿ςᆨh",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ςᆨℌ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 192",
+   "text": "ﬁ̀ﬀガେ़ςéིﾟ　ǅÅℌ\ŕ̂1　",
+   "query": "̂①ς",
+   "terms": [
+    "̂1ς"
+   ],
+   "normalized": "fìffガେ़ςé゚ི džåh\ŕ̂1 ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 193",
+   "text": "कbｆÅक㍿\ǹାー각\nΣ\naାྀ\r\nक̂ｰ",
+   "query": "\n",
+   "terms": [],
+   "normalized": "कbfåक株式会社\ǹାー각\nσ\naାྀ\r\nक̂ー",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 194",
+   "text": "ͅ①ﾞÅß　σͅ〜",
+   "query": "Ι〜",
+   "terms": [
+    "ι〜"
+   ],
+   "normalized": "ͅ1゙åß σͅ〜",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 195",
+   "text": "Åガﾞ﻿Ⅻσི Åςİི̂ℌAｆ़Z",
+   "query": "σ",
+   "terms": [
+    "σ"
+   ],
+   "normalized": "åガ゙﻿xiiσི åςiི̇̂haf़z",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "σི"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 196",
+   "text": "ｶｱ野\rक़𠮷ßℌı㍿゚ı\nୗ",
+   "query": "゚ı\n",
+   "terms": [
+    "゚ı"
+   ],
+   "normalized": "カア野\rक़𠮷ßhı株式会社゚ı\nୗ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "㍿゚ı"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 197",
+   "text": "ᆨᆨｱİ ᄀÅZ̈́क़ΣﬃେΣ",
+   "query": "Σ",
+   "terms": [
+    "σ"
+   ],
+   "normalized": "ᆨᆨアi̇ ᄀåz̈́क़σffiେσ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Σ",
+      "Σ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 198",
+   "text": "〜ୗﬃ़क़ℌི～ᄀ",
+   "query": "ℌ",
+   "terms": [
+    "h"
+   ],
+   "normalized": "〜ୗffi़क़hི~ᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ℌི"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 199",
+   "text": "éｰeZ野େ\n़゚1eﬀﾟ",
+   "query": "Éｰ",
+   "terms": [
+    "éー"
+   ],
+   "normalized": "éーez野େ\n़゚1eff゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "éｰ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 200",
+   "text": "ℌে각ིΣıガﾞᄀ\r\n",
+   "query": "Hে",
+   "terms": [
+    "hে"
+   ],
+   "normalized": "hে각ིσıガ゙ᄀ\r\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ℌে"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 201",
+   "text": "̂İ゚েﾞ̀ǅ〜〜ାା",
+   "query": "゚ে",
+   "terms": [
+    "゚ে"
+   ],
+   "normalized": "̂i゚̇ে゙̀dž〜〜ାା",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "İ゚েﾞ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 202",
+   "text": "ⅫaZା㍿ ー",
+   "query": "aZ",
+   "terms": [
+    "az"
+   ],
+   "normalized": "xiiazା株式会社 ー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "aZା"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 203",
+   "text": "Ⅻ각a゙゙ßÅ゙カୗ﻿",
+   "query": "Å゙",
+   "terms": [
+    "å゙"
+   ],
+   "normalized": "xii각a゙゙ßå゙カୗ﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Å゙"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 204",
+   "text": "﻿ིི́ｱﬁℌ①A\r～ে́bİ1",
+   "query": "①A\r～",
+   "terms": [
+    "1a",
+    "~"
+   ],
+   "normalized": "﻿ིི́アfih1a\r~ে́bi̇1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①A"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "～"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 205",
+   "text": "㍿̕㍿ᄀßིΣ㍿\n",
+   "query": "カ1̂",
+   "terms": [
+    "カ1̂"
+   ],
+   "normalized": "株式会社̕株式会社ᄀßིσ株式会社\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 206",
+   "text": "ｶガÅ野㍿Ｆ",
+   "query": "ｶガÅ野",
+   "terms": [
+    "カガå野"
+   ],
+   "normalized": "カガå野株式会社f",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｶガÅ野"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 207",
+   "text": "野ͅßཱZ\r\n̕ﾟཱaZｰ",
+   "query": "ßཱ",
+   "terms": [
+    "ßཱ"
+   ],
+   "normalized": "野ͅßཱz\r\n゚ཱ̕azー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ßཱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 208",
+   "text": "가ାकͅｶ가ﬁେᆨカガ",
+   "query": "େᆨカガ",
+   "terms": [
+    "େᆨカガ"
+   ],
+   "normalized": "가ାकͅカ가fiେᆨカガ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "େᆨカガ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 209",
+   "text": "ᅡ㍿̕〜～AＦé̀㍿Åक़野ÅaÅ̀",
+   "query": "̀",
+   "terms": [
+    "̀"
+   ],
+   "normalized": "ᅡ株式会社̕〜~afé̀株式会社åक़野åaå̀",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "é̀",
+      "Å̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 210",
+   "text": "bﾟİÅﬀা̣ﾞྀ\nｶ゙ཱ",
+   "query": "ཱ",
+   "terms": [
+    "ཱ"
+   ],
+   "normalized": "b゚i̇åffা゙ྀ̣\nガཱ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ｶ゙ཱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 211",
+   "text": "̀ßℌǅｱ\ǹσｶ̣　ୗaା\r\naΣ\r\n̕é野",
+   "query": "ﬁ",
+   "terms": [
+    "fi"
+   ],
+   "normalized": "̀ßhdžア\ǹσカ̣ ୗaା\r\naσ\r\n̕é野",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 212",
+   "text": "ͅｶⅫe𠮷̂ͅǅカ〜ｶᄀﬁıｆ़̂",
+   "query": "ｆ़",
+   "terms": [
+    "f़"
+   ],
+   "normalized": "ͅカxiie𠮷̂ͅdžカ〜カᄀfiıf़̂",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｆ़̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 213",
+   "text": "σﬆ가éक़̀ⅫーİᅡﬃAﬆ゙ིè①ﬀ",
+   "query": "́ୗß",
+   "terms": [
+    "́ୗß"
+   ],
+   "normalized": "σst가éक़̀xiiーi̇ᅡffiast゙ིè1ff",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 214",
+   "text": "ｰⅫﬃ̕େﬀÅガᄀ﻿野A　 ̀ーＦガᅡℌ̀İ\r\n़",
+   "query": "ﬀÅ",
+   "terms": [
+    "ffå"
+   ],
+   "normalized": "ーxiiffi̕େffåガᄀ﻿野a  ̀ーfガᅡh̀i̇\r\n़",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀÅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 215",
+   "text": "e  ে﻿েେカﬆཱक﻿゙",
+   "query": "ে﻿েେ",
+   "terms": [
+    "ে",
+    "েେ"
+   ],
+   "normalized": "e  ে﻿েେカstཱक﻿゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ে",
+      "ে",
+      "েେ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 216",
+   "text": "①ß\n1ᄀ①ᅡ",
+   "query": "ᅡ",
+   "terms": [
+    "ᅡ"
+   ],
+   "normalized": "1ß\n1ᄀ1ᅡ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "①ᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 217",
+   "text": "野ﬆ①ᆨྀﾟ　̀̕",
+   "query": "̀̕",
+   "terms": [
+    "̀̕"
+   ],
+   "normalized": "野st1ᆨ゚ྀ ̀̕",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "　̀̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 218",
+   "text": "ı̕ガﬆା़́aᆨ가゙ᅡक क़ςσ゚﻿カ",
+   "query": "ᅡ",
+   "terms": [
+    "ᅡ"
+   ],
+   "normalized": "ı̕ガstା़́aᆨ가゙ᅡक क़ςσ゚﻿カ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "가゙ᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 219",
+   "text": "\nেୗガ́ﾟ",
+   "query": "ﾟ",
+   "terms": [
+    "゚"
+   ],
+   "normalized": "\nেୗガ゚́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ガ́ﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 220",
+   "text": "ﾞℌーୗガ ǅ゚ﬆ",
+   "query": "ǅ゚ﬆ",
+   "terms": [
+    "dž゚st"
+   ],
+   "normalized": "゙hーୗガ dž゚st",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ǅ゚ﬆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 221",
+   "text": "σﾞﬀ゚İbིাΣྀେ",
+   "query": "ྀ",
+   "terms": [
+    "ྀ"
+   ],
+   "normalized": "σ゙ff゚i̇bིাσྀେ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Σྀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 222",
+   "text": "゙ℌୗା﻿",
+   "query": "゙Hୗା",
+   "terms": [
+    "゙hୗା"
+   ],
+   "normalized": "゙hୗା﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "゙ℌୗା"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 223",
+   "text": "σ～क़σ1ᅡେ㍿\r̂\rﬀक़ßéﬆাーa",
+   "query": "Σ～क़",
+   "terms": [
+    "σ~क़"
+   ],
+   "normalized": "σ~क़σ1ᅡେ株式会社\r̂\rffक़ßéstাーa",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "σ～क़"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 224",
+   "text": "ﬁ\r\neﬁǅΣ\re゚1ᄀςÅΣáｰ～̀﻿　İ",
+   "query": "FI\r\nE",
+   "terms": [
+    "fi",
+    "e"
+   ],
+   "normalized": "fi\r\nefidžσ\re゚1ᄀςåσáー~̀﻿ i̇",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬁ"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "ﬁ",
+      "e"
+     ]
+    },
+    {
+     "line": 3,
+     "matched": [
+      "e゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 225",
+   "text": "ାⅫǅ﻿ ͅﬀ𠮷ǅ가̈́ᆨ가ཱéｆ",
+   "query": "ᄀ̈́",
+   "terms": [
+    "ᄀ̈́"
+   ],
+   "normalized": "ାxiidž﻿ ͅff𠮷dž가̈́ᆨ가ཱéf",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 226",
+   "text": "éー̀ｆྀ̣́①Σ\rZᄀéİ ̣",
+   "query": "𠮷\r\n",
+   "terms": [
+    "𠮷"
+   ],
+   "normalized": "éー̀fྀ̣́1σ\rzᄀéi̇ ̣",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 227",
+   "text": "﻿\neᄀﬆ Åᅡǅ\nΣ̈́\n　ｱ",
+   "query": "\n",
+   "terms": [],
+   "normalized": "﻿\neᄀst åᅡdž\nσ̈́\n ア",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 228",
+   "text": "েıｶé̂ﬁୗﬀ ǅ़ İⅫＦ〜",
+   "query": "Ｆ",
+   "terms": [
+    "f"
+   ],
+   "normalized": "েıカé̂fiୗff dž़ i̇xiif〜",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Ｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 229",
+   "text": "ⅫÅカｰ́ᅡ각",
+   "query": "Åカー́",
+   "terms": [
+    "åカー́"
+   ],
+   "normalized": "xiiåカー́ᅡ각",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Åカｰ́ᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 230",
+   "text": "𠮷Ｆ㍿ᄀ̀σı़́ｰ ",
+   "query": "ΣÍ",
+   "terms": [
+    "σí"
+   ],
+   "normalized": "𠮷f株式会社ᄀ̀σı़́ー ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 231",
+   "text": "ﬀ\r\naक़ཱ～σ①",
+   "query": "ZZ",
+   "terms": [
+    "zz"
+   ],
+   "normalized": "ff\r\naक़ཱ~σ1",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 232",
+   "text": "İ가　ﾞাǅᄀﬀ～é～Åﬀ　ྀ\n가Aß",
+   "query": "ǅ",
+   "terms": [
+    "dž"
+   ],
+   "normalized": "i̇가 ゙াdžᄀff~é~åff ྀ\n가aß",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ǅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 233",
+   "text": "〜ᄀ゚ｶﬁ　ｱ〜ıσﾟﾟ̣",
+   "query": "ı̂",
+   "terms": [
+    "ı̂"
+   ],
+   "normalized": "〜ᄀ゚カfi ア〜ıσ゚゚̣",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 234",
+   "text": "ıＦ　̣1Ｆı゚",
+   "query": "　̣",
+   "terms": [
+    "̣"
+   ],
+   "normalized": "ıf ̣1fı゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "　̣"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 235",
+   "text": "aﬀཱﬆｆ～̕ﬆ野 ーେa\ǹσｰﬃﬁ",
+   "query": "ﬀཱ",
+   "terms": [
+    "ffཱ"
+   ],
+   "normalized": "affཱstf~̕st野 ーେa\ǹσーffifi",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀཱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 236",
+   "text": "野각カ́σbーে",
+   "query": "̀野",
+   "terms": [
+    "̀野"
+   ],
+   "normalized": "野각カ́σbーে",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 237",
+   "text": "\n\r\n̕～़ーÅë́ͅｶｶaßΣাᄀカｶ",
+   "query": " 각",
+   "terms": [
+    "각"
+   ],
+   "normalized": "\n\r\n̕~़ーåë́ͅカカaßσাᄀカカ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 238",
+   "text": "ıガガｰᆨﾟΣ゚Ｆßσ～𠮷ーb",
+   "query": "𠮷ーB",
+   "terms": [
+    "𠮷ーb"
+   ],
+   "normalized": "ıガガーᆨ゚σ゚fßσ~𠮷ーb",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "𠮷ーb"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 239",
+   "text": "ིⅫﾟ　éཱﬀÅﬀা̂ᄀςᄀ1　ℌｰﬃ̣　\r\nb",
+   "query": "ﬀা",
+   "terms": [
+    "ffা"
+   ],
+   "normalized": "ིxii゚ éཱffåffা̂ᄀςᄀ1 hーffị \r\nb",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀা̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 240",
+   "text": "㍿ྀ ℌΣཱ́①bﬆbୗ",
+   "query": " H",
+   "terms": [
+    "h"
+   ],
+   "normalized": "株式会社ྀ hσཱ́1bstbୗ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ℌ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 241",
+   "text": "̣ガｆ\rﬃZbς野",
+   "query": "̣ガＦ",
+   "terms": [
+    "̣ガf"
+   ],
+   "normalized": "̣ガf\rffizbς野",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "̣ガｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 242",
+   "text": "Σ̈́Ｆ́é﻿\nÅﾟᅡAﬆ",
+   "query": "ᅡAST",
+   "terms": [
+    "ᅡast"
+   ],
+   "normalized": "σ̈́f́é﻿\nå゚ᅡast",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ÅﾟᅡAﬆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 243",
+   "text": "カ가𠮷ᄀﬀᅡᄀıྀİ́",
+   "query": "가𠮷",
+   "terms": [
+    "가𠮷"
+   ],
+   "normalized": "カ가𠮷ᄀffᅡᄀıྀi̇́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "가𠮷"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 244",
+   "text": "ς̈́Å̂가 ́a",
+   "query": "ガ가゚",
+   "terms": [
+    "ガ가゚"
+   ],
+   "normalized": "ς̈́å̂가 ́a",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 245",
+   "text": "ßﬀﾟa़ͅßཱ̣Aaक\r각ི 〜\nae",
+   "query": "େ\n",
+   "terms": [
+    "େ"
+   ],
+   "normalized": "ßff゚a़ͅßཱ̣aaक\r각ི 〜\nae",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 246",
+   "text": "कྀ野eｱ①",
+   "query": "〜 ে",
+   "terms": [
+    "〜",
+    "ে"
+   ],
+   "normalized": "कྀ野eア1",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 247",
+   "text": "̀ᄀＦ゙ྀིା",
+   "query": "ା",
+   "terms": [
+    "ା"
+   ],
+   "normalized": "̀ᄀf゙ྀིା",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Ｆ゙ྀིା"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 248",
+   "text": "bı̀̈́eक़́ﾞßeカǅ",
+   "query": "B",
+   "terms": [
+    "b"
+   ],
+   "normalized": "bı̀̈́eक़゙́ßeカdž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "b"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 249",
+   "text": "़̂̂ୗカﾟ̈́̀b゙㍿ᄀིςᆨ",
+   "query": "İᅡ",
+   "terms": [
+    "i̇ᅡ"
+   ],
+   "normalized": "़̂̂ୗカ゚̈́̀b゙株式会社ᄀིςᆨ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 250",
+   "text": "1ﾟ1ﬀ1̣ﾟ̀̂Åা\rßeİー́ାｆ",
+   "query": "ー́ା",
+   "terms": [
+    "ー́ା"
+   ],
+   "normalized": "1゚1ff1゚̣̀̂åা\rßei̇ー́ାf",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ー́ା"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 251",
+   "text": "〜ᅡେ̀াZᄀͅ～̀İﬀeাAﬀᄀ",
+   "query": "ｰİ",
+   "terms": [
+    "ーi̇"
+   ],
+   "normalized": "〜ᅡେ̀াzᄀͅ~̀i̇ffeাaffᄀ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 252",
+   "text": "〜ﾞ̈́ｱaﬀ𠮷ᅡ",
+   "query": "ｱaﬀ𠮷",
+   "terms": [
+    "アaff𠮷"
+   ],
+   "normalized": "〜゙̈́アaff𠮷ᅡ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｱaﬀ𠮷ᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 253",
+   "text": "ｶ̂̕ｶ﻿ﬆσ1ｶℌ",
+   "query": "̂̕",
+   "terms": [
+    "̂̕"
+   ],
+   "normalized": "カ̂̕カ﻿stσ1カh",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｶ̂̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 254",
+   "text": "Å1𠮷ǅ1 éक",
+   "query": "Å1𠮷",
+   "terms": [
+    "å1𠮷"
+   ],
+   "normalized": "å1𠮷dž1 éक",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Å1𠮷"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 255",
+   "text": "①ﬀﾟßﬃେᄀaｶ㍿ᆨǅ～̣Ⅻé゙̀େक",
+   "query": "゙̀",
+   "terms": [
+    "゙̀"
+   ],
+   "normalized": "1ff゚ßffiେᄀaカ株式会社ᆨdž~̣xiié゙̀େक",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "é゙̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 256",
+   "text": "ୗ　éাＦ゙̈́～ཱ̣̣ᄀ～େﬀς",
+   "query": "ﬀ̀",
+   "terms": [
+    "ff̀"
+   ],
+   "normalized": "ୗ éাf゙̈́~ཱ̣̣ᄀ~େffς",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 257",
+   "text": "각㍿̀\rཱİ﻿カｆାାｰ ̀Åﬀﬀaİྀı﻿\n",
+   "query": "ାー ̀",
+   "terms": [
+    "ାー",
+    "̀"
+   ],
+   "normalized": "각株式会社̀\rཱi̇﻿カfାାー ̀åffffaiྀ̇ı﻿\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "㍿̀"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "ｆାାｰ",
+      " ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 258",
+   "text": "ｰé〜゚̀̕ﬁ～\r\n̈́̂각ﾟZÅﾟ̣ﬀ",
+   "query": "〜",
+   "terms": [
+    "〜"
+   ],
+   "normalized": "ーé〜゚̀̕fi~\r\n̈́̂각゚zạ゚̊ff",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "〜゚̀̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 259",
+   "text": "～Åི̈́ᅡÅ\ńßﬀZⅫ̀ı野ガक़ﬃ",
+   "query": "XIÌI野",
+   "terms": [
+    "xiìi野"
+   ],
+   "normalized": "~åི̈́ᅡå\ńßffzxiìı野ガक़ffi",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 260",
+   "text": "̕\nıིͅ㍿ে̀େẹ́ﬀ़́̈́eﬁେeୗ゙̀ᆨ",
+   "query": "゚ﬆͅ",
+   "terms": [
+    "゚stͅ"
+   ],
+   "normalized": "̕\nıིͅ株式会社ে̀େẹ́ff़́̈́efiେeୗ゙̀ᆨ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 261",
+   "text": "ୗཱ㍿ྀ각éℌେᅡ̣가\r\nାୗ̀野ｱ̀𠮷ﬃⅫßb\r",
+   "query": "𠮷FFIⅫSS",
+   "terms": [
+    "𠮷ffixiiss"
+   ],
+   "normalized": "ୗཱ株式会社ྀ각éhେᅡ̣가\r\nାୗ̀野ア̀𠮷ffixiißb\r",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 262",
+   "text": "Ｆ野̣　1ྀ̀େΣ̂̂ᄀｶa ",
+   "query": "゙ガ",
+   "terms": [
+    "゙ガ"
+   ],
+   "normalized": "f野̣ 1ྀ̀େσ̂̂ᄀカa ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 263",
+   "text": "﻿İbେⅫİ゙ﬆß1ིıー़゚ᄀaᄀ̣Ｆカ\n",
+   "query": "Ｆカ",
+   "terms": [
+    "fカ"
+   ],
+   "normalized": "﻿i̇bେxiii゙̇stß1ིıー़゚ᄀaᄀ̣fカ\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Ｆカ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 264",
+   "text": "㍿ガ̀েେཱ̕　〜ୗ",
+   "query": "野ི̂",
+   "terms": [
+    "野ི̂"
+   ],
+   "normalized": "株式会社ガ̀েେཱ̕ 〜ୗ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 265",
+   "text": "ｱσ\r①̈́̕ßガ𠮷ﬀßΣİ़ﬆｶ́ᄀ",
+   "query": "𠮷",
+   "terms": [
+    "𠮷"
+   ],
+   "normalized": "アσ\r1̈́̕ßガ𠮷ffßσi़̇stカ́ᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "𠮷"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 266",
+   "text": "ﬆ〜া̈́ে　ガୗéﾞ～ß̣̈́bﾟ",
+   "query": " ᅡ",
+   "terms": [
+    "ᅡ"
+   ],
+   "normalized": "st〜া̈́ে ガୗé゙~ß̣̈́b゚",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 267",
+   "text": "゚̀ᄀｰ ᄀ가\n",
+   "query": "ー ᄀ가",
+   "terms": [
+    "ー",
+    "ᄀ가"
+   ],
+   "normalized": "゚̀ᄀー ᄀ가\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｰ",
+      "ᄀ가"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 268",
+   "text": "େ़̀क̀",
+   "query": "̀",
+   "terms": [
+    "̀"
+   ],
+   "normalized": "େ़̀क̀",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "େ़̀",
+      "क̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 269",
+   "text": "েaAୗ ིÅb A　ে㍿ǅ AẠ̊",
+   "query": "ᄀেℌ",
+   "terms": [
+    "ᄀেh"
+   ],
+   "normalized": "েaaୗ ིåb a ে株式会社dž aạ̊",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 270",
+   "text": "ﬁ゚ﾟ゚ｰΣーaｶÅーक",
+   "query": "Σー",
+   "terms": [
+    "σー"
+   ],
+   "normalized": "fi゚゚゚ーσーaカåーक",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Σー"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 271",
+   "text": "가bཱୗeA野カ̀𠮷क",
+   "query": "가bཱ",
+   "terms": [
+    "가bཱ"
+   ],
+   "normalized": "가bཱୗea野カ̀𠮷क",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "가bཱୗ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 272",
+   "text": "́ーⅫেᆨﾟℌୗÅᅡσﬀ̂क̀ς\rᅡ　゙ା́Ｆ",
+   "query": "σା",
+   "terms": [
+    "σା"
+   ],
+   "normalized": "́ーxiiেᆨ゚hୗåᅡσff̂क̀ς\rᅡ ゙ା́f",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 273",
+   "text": "\r़İｆÅZ゙̕̕Zﾞ",
+   "query": "̕",
+   "terms": [
+    "̕"
+   ],
+   "normalized": "\r़i̇fåz゙̕̕z゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "Z゙̕̕",
+      "Z゙̕̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 274",
+   "text": "ς ｶ゙\r\r\nİẐße",
+   "query": "éｶ",
+   "terms": [
+    "éカ"
+   ],
+   "normalized": "ς ガ\r\r\ni̇ẑße",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 275",
+   "text": "̀ℌ ़̈́াZZカ①ガাﾞﾟﬃ",
+   "query": "σ～",
+   "terms": [
+    "σ~"
+   ],
+   "normalized": "̀h ़̈́াzzカ1ガা゙゚ffi",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 276",
+   "text": "각̣̕ℌ゙ ୗ゚",
+   "query": "〜क़ς",
+   "terms": [
+    "〜क़ς"
+   ],
+   "normalized": "각̣̕h゙ ୗ゚",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 277",
+   "text": "ﬃﬃ﻿़野ୗỊ̇\rᆨ〜ςガकᅡ〜ｰカⅫୗ゙a",
+   "query": "̣",
+   "terms": [
+    "̣"
+   ],
+   "normalized": "ffiffi﻿़野ୗị̇\rᆨ〜ςガकᅡ〜ーカxiiୗ゙a",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 278",
+   "text": "ﾞ〜　野ାେ﻿〜ཱﾞ～İAﬁガe\n",
+   "query": "\n",
+   "terms": [],
+   "normalized": "゙〜 野ାେ﻿〜゙ཱ~i̇afiガe\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 279",
+   "text": "ཱི〜\r\n﻿",
+   "query": "̀",
+   "terms": [
+    "̀"
+   ],
+   "normalized": "ཱི〜\r\n﻿",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 280",
+   "text": "\r\nςᅡİིς",
+   "query": "ςᅡİ",
+   "terms": [
+    "ςᅡi̇"
+   ],
+   "normalized": "\r\nςᅡiི̇ς",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ςᅡİི"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 281",
+   "text": "Aｶে̈́ǅ\rİ　ୗﬆﾞÅZß́ıིǅ",
+   "query": "Ǆ",
+   "terms": [
+    "dž"
+   ],
+   "normalized": "aカে̈́dž\ri̇ ୗst゙åzß́ıིdž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ǅ"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "ǅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 282",
+   "text": "ｆß〜াᅡİ",
+   "query": "ཱ",
+   "terms": [
+    "ཱ"
+   ],
+   "normalized": "fß〜াᅡi̇",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 283",
+   "text": "～ୗ ーཱıǅ̂㍿েー́̂Ｆİ\nÅ Z",
+   "query": "㍿েー́",
+   "terms": [
+    "株式会社েー́"
+   ],
+   "normalized": "~ୗ ーཱıdž̂株式会社েー́̂fi̇\nå z",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "㍿েー́̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 284",
+   "text": "াﾟཱ́া̈́",
+   "query": "ཱ́া̈́",
+   "terms": [
+    "ཱ́া̈́"
+   ],
+   "normalized": "া゚ཱ́া̈́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "াﾟཱ́া̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 285",
+   "text": " क़ Åﬀ̂A",
+   "query": " Å",
+   "terms": [
+    "å"
+   ],
+   "normalized": " क़ åff̂a",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Å"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 286",
+   "text": "각Åେͅｶ",
+   "query": "Åେͅ",
+   "terms": [
+    "åେͅ"
+   ],
+   "normalized": "각åେͅカ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Åେͅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 287",
+   "text": "ᄀ𠮷ྀ가̣̀̕Σ﻿野ାZé",
+   "query": "①",
+   "terms": [
+    "1"
+   ],
+   "normalized": "ᄀ𠮷ྀ가̣̀̕σ﻿野ାzé",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 288",
+   "text": "़ıक़e가ebＦେ①",
+   "query": "ﬀ﻿Å",
+   "terms": [
+    "ff",
+    "å"
+   ],
+   "normalized": "़ıक़e가ebfେ1",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 289",
+   "text": "1़Zﾞﬁक़ｶୗℌ﻿Σσ̂ͅᅡ﻿ᄀ̣ ",
+   "query": " σｰ",
+   "terms": [
+    "σー"
+   ],
+   "normalized": "1़z゙fiक़カୗh﻿σσ̂ͅᅡ﻿ᄀ̣ ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 290",
+   "text": "ーﬆ～〜ｶeﬆ\r\nᄀ",
+   "query": "İᆨ",
+   "terms": [
+    "i̇ᆨ"
+   ],
+   "normalized": "ーst~〜カest\r\nᄀ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 291",
+   "text": "ᄀⅫ̀ﾟक़①̈́İ",
+   "query": "ℌﾟ",
+   "terms": [
+    "h゚"
+   ],
+   "normalized": "ᄀxiì゚क़1̈́i̇",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 292",
+   "text": "ୗガͅｰİZİ①゚カ㍿ﾞ",
+   "query": "①゚",
+   "terms": [
+    "1゚"
+   ],
+   "normalized": "ୗガͅーi̇zi̇1゚カ株式会社゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "①゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 293",
+   "text": "ᄀﾞ﻿ﾞﾞ̂",
+   "query": "㍿",
+   "terms": [
+    "株式会社"
+   ],
+   "normalized": "ᄀ゙﻿゙゙̂",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 294",
+   "text": "eσେﬆা́ା̈́ﬀ́ σେ﻿σb가İⅫｱ ",
+   "query": "σb가İ",
+   "terms": [
+    "σb가i̇"
+   ],
+   "normalized": "eσେstা́ା̈́ff́ σେ﻿σb가i̇xiiア ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "σb가İ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 295",
+   "text": "ﾟÅⅫΣᆨ\r\nカー̀̂ℌéＦﬀbǅেéི̂",
+   "query": "Σᆨ",
+   "terms": [
+    "σᆨ"
+   ],
+   "normalized": "゚åxiiσᆨ\r\nカー̀̂héfffbdžেéི̂",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Σᆨ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 296",
+   "text": "́ͅｰ①Σ～ﾟℌାྀাΣ　\r　AAσ ི̈́",
+   "query": "　\r　",
+   "terms": [],
+   "normalized": "́ͅー1σ~゚hାྀাσ \r aaσ ི̈́",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 297",
+   "text": "ﬆ\r़̕ǅक़゚ıｶ̀ｆ̣\r\n̕ｆﾟaℌାིｰেİ",
+   "query": "\r\n",
+   "terms": [],
+   "normalized": "st\r़̕džक़゚ıカ̀f̣\r\n̕f゚ahାིーেi̇",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 298",
+   "text": "가～ℌ野〜Ｆ̣",
+   "query": "ガςｶ",
+   "terms": [
+    "ガςカ"
+   ],
+   "normalized": "가~h野〜f̣",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 299",
+   "text": "াß゚゙̀　̈́ᄀeେ가1Z゙ーΣカｆ1",
+   "query": "1",
+   "terms": [
+    "1"
+   ],
+   "normalized": "াß゚゙̀ ̈́ᄀeେ가1z゙ーσカf1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "1",
+      "1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 300",
+   "text": " ～〜कﾟ\r〜ୗक़ୗᄀ",
+   "query": "İ",
+   "terms": [
+    "i̇"
+   ],
+   "normalized": " ~〜क゚\r〜ୗक़ୗᄀ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 301",
+   "text": "ı̀ガ\n゙ྀୗাⅫİ\n～̀া\n゙ྀ̕Å",
+   "query": "Å",
+   "terms": [
+    "å"
+   ],
+   "normalized": "ı̀ガ\n゙ྀୗাxiii̇\n~̀া\n゙ྀ̕å",
+   "hit": true,
+   "lines": [
+    {
+     "line": 4,
+     "matched": [
+      "Å"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 302",
+   "text": "각\r\nß각াﬆZ̀",
+   "query": "ST",
+   "terms": [
+    "st"
+   ],
+   "normalized": "각\r\nß각াstz̀",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﬆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 303",
+   "text": "ི〜̣াı",
+   "query": "I",
+   "terms": [
+    "i"
+   ],
+   "normalized": "ི〜̣াı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 304",
+   "text": "Ⅻﬆཱǅﬆ野ｆ　ﬆ",
+   "query": "Ⅻﬆཱ",
+   "terms": [
+    "xiistཱ"
+   ],
+   "normalized": "xiistཱdžst野f st",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Ⅻﬆཱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 305",
+   "text": "कーÅǅİাßＦｆ̣́ℌ̀ﬃß野ྀେﬃ़̀",
+   "query": "̣́H̀",
+   "terms": [
+    "̣́h̀"
+   ],
+   "normalized": "कーådži̇াßff̣́h̀ffiß野ྀେffì़",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｆ̣́ℌ̀"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 306",
+   "text": "\néaͅÅ̀ｱ゚〜ßİＦé̀",
+   "query": "𠮷",
+   "terms": [
+    "𠮷"
+   ],
+   "normalized": "\néaͅå̀ア゚〜ßi̇fé̀",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 307",
+   "text": "ﬀΣ\rেAéZAཱ\rー̕Ｆ\r\nℌﬃςﬀÅAーｶa",
+   "query": "\r\n",
+   "terms": [],
+   "normalized": "ffσ\rেaézaཱ\rー̕f\r\nhffiςffåaーカa",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 308",
+   "text": "ͅＦＦ　ｱা̕ｰﾟͅ ｆ İͅᄀେﬁ가ﬀ﻿ガﾟ",
+   "query": "FI가FF﻿",
+   "terms": [
+    "fi가ff"
+   ],
+   "normalized": "ͅff アা̕ー゚ͅ f i̇ͅᄀେfi가ff﻿ガ゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬁ가ﬀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 309",
+   "text": "Å㍿कς̈́",
+   "query": "ς",
+   "terms": [
+    "ς"
+   ],
+   "normalized": "å株式会社कς̈́",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ς̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 310",
+   "text": "ℌक़①ıÅཱི̈́1ে",
+   "query": "ི̈́1",
+   "terms": [
+    "ི̈́1"
+   ],
+   "normalized": "hक़1ıåཱི̈́1ে",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Åཱི̈́1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 311",
+   "text": "ིーେｆÅAᆨ\n़〜ﬁÅ〜bàͅ가ﬁ𠮷ｱｰাa",
+   "query": "ﬁ𠮷ｱ",
+   "terms": [
+    "fi𠮷ア"
+   ],
+   "normalized": "ིーେfåaᆨ\n़〜fiå〜bàͅ가fi𠮷アーাa",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﬁ𠮷ｱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 312",
+   "text": "ガﬆেıﾟß野क़ା़～각〜〜",
+   "query": "SS野",
+   "terms": [
+    "ss野"
+   ],
+   "normalized": "ガstেı゚ß野क़ା़~각〜〜",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 313",
+   "text": "ﾟ\r̕①각\r\nୗb゙ﬆℌ゚aা̀野ে ",
+   "query": "ᄀß",
+   "terms": [
+    "ᄀß"
+   ],
+   "normalized": "゚\r̕1각\r\nୗb゙sth゚aা̀野ে ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 314",
+   "text": "ﬀガ ﾟ　ıßÅーσℌ̣AÅΣᄀ㍿ﬀıı",
+   "query": "ﬀ",
+   "terms": [
+    "ff"
+   ],
+   "normalized": "ffガ ゚ ıßåーσḥaåσᄀ株式会社ffıı",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀ",
+      "ﬀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 315",
+   "text": "Zｶ野ে野ୗ1 가ﬁཱ́aﬆୗ\r\n野İ̕ﾞ゙Σक",
+   "query": "가FI",
+   "terms": [
+    "가fi"
+   ],
+   "normalized": "zカ野ে野ୗ1 가fíཱastୗ\r\n野i゙゙̇̕σक",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 316",
+   "text": "ｱ ̀ｶßक़Åℌ़̈́ÅＦﾞ〜ᄀकｶᄀ　ﬀガ̀σ́",
+   "query": "①",
+   "terms": [
+    "1"
+   ],
+   "normalized": "ア ̀カßक़åḧ़́åf゙〜ᄀकカᄀ ffガ̀σ́",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 317",
+   "text": "ｰཱeＦｶガ가カकσୗཱﾟ",
+   "query": "カक",
+   "terms": [
+    "カक"
+   ],
+   "normalized": "ーཱefカガ가カकσୗ゚ཱ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "カक"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 318",
+   "text": "〜́ςୗཱͅ\reｶı ｱカक",
+   "query": "bᄀﾟ",
+   "terms": [
+    "bᄀ゚"
+   ],
+   "normalized": "〜́ςୗཱͅ\reカı アカक",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 319",
+   "text": "İᆨ゙İཱା゙ͅ",
+   "query": "ͅ",
+   "terms": [
+    "ͅ"
+   ],
+   "normalized": "i̇ᆨ゙iཱ̇ା゙ͅ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "İཱା゙ͅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 320",
+   "text": "ᄀ　İཱͅǅς",
+   "query": " İཱΙ",
+   "terms": [
+    "iཱ̇ι"
+   ],
+   "normalized": "ᄀ iཱ̇ͅdžς",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 321",
+   "text": "ςﬁোﾞ\n",
+   "query": "Z̀A",
+   "terms": [
+    "z̀a"
+   ],
+   "normalized": "ςfiো゙\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 322",
+   "text": "Σ́ୗᆨﾟ　ﾟིＦİℌカ",
+   "query": "カ",
+   "terms": [
+    "カ"
+   ],
+   "normalized": "σ́ୗᆨ゚ ゚ིfi̇hカ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "カ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 323",
+   "text": "Å éｰ̀aིǅ̣̕ﾟⅫ",
+   "query": "𠮷 ",
+   "terms": [
+    "𠮷"
+   ],
+   "normalized": "å éー̀aིdẓ゚̌̕xii",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 324",
+   "text": " \nͅୗZﾟｰ",
+   "query": "ୗZﾟ",
+   "terms": [
+    "ୗz゚"
+   ],
+   "normalized": " \nͅୗz゚ー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ͅୗZﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 325",
+   "text": "ାཱक﻿ÅℌﾞাZ\r\n",
+   "query": "Z",
+   "terms": [
+    "z"
+   ],
+   "normalized": "ାཱक﻿åh゙াz\r\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 326",
+   "text": "ﬁǅི̈́각া̕ᄀ̀ǅक़ﾟᅡﬃ̣েﬀཱßb",
+   "query": "ﾟᅡ",
+   "terms": [
+    "゚ᅡ"
+   ],
+   "normalized": "fidžི̈́각া̕ᄀ̀džक़゚ᅡffịেffཱßb",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क़ﾟᅡ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 327",
+   "text": "野াﬃ́େ",
+   "query": "́",
+   "terms": [
+    "́"
+   ],
+   "normalized": "野াffíେ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 328",
+   "text": "̣éᄀ゚①ে゙ͅ﻿াbＦ̣େa",
+   "query": "ﬁ",
+   "terms": [
+    "fi"
+   ],
+   "normalized": "̣éᄀ゚1ে゙ͅ﻿াbf̣େa",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 329",
+   "text": "ཱı ́aᅡ﻿াｆͅେ각़̂ᄀガﬆ",
+   "query": "각़̂ᄀ",
+   "terms": [
+    "각़̂ᄀ"
+   ],
+   "normalized": "ཱı ́aᅡ﻿াfͅେ각़̂ᄀガst",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "각़̂ᄀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 330",
+   "text": "̀ℌ①ᄀガ",
+   "query": "̀ℌ①",
+   "terms": [
+    "̀h1"
+   ],
+   "normalized": "̀h1ᄀガ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "̀ℌ①"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 331",
+   "text": "\r\nͅｱ𠮷Σ\r가",
+   "query": "　Ⅻ",
+   "terms": [
+    "xii"
+   ],
+   "normalized": "\r\nͅア𠮷σ\r가",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 332",
+   "text": "ǅς～̕1̂\ne़é̕\r\nྀᆨﬁ़゚㍿İﬆ～eßÅ",
+   "query": "゚",
+   "terms": [
+    "゚"
+   ],
+   "normalized": "džς~̕1̂\ne़é̕\r\nྀᆨfi़゚株式会社i̇st~eßå",
+   "hit": true,
+   "lines": [
+    {
+     "line": 3,
+     "matched": [
+      "ﬁ़゚"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 333",
+   "text": "ୗ﻿　\nｶ̈́①̀ᆨeﬀÅaカ̈́ͅ㍿ ℌℌｶǅक",
+   "query": "େ",
+   "terms": [
+    "େ"
+   ],
+   "normalized": "ୗ﻿ \nカ̈́1̀ᆨeffåaカ̈́ͅ株式会社 hhカdžक",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 334",
+   "text": "ﬁßßୗक़̀ﾟﾟ̈́﻿̀ℌⅫྀｆ① ",
+   "query": "ﾟ̈́﻿̀",
+   "terms": [
+    "゚̈́",
+    "̀"
+   ],
+   "normalized": "fißßୗक़゚゚̀̈́﻿̀hxiiྀf1 ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 335",
+   "text": "ｶ̕㍿ガ ᆨི𠮷",
+   "query": "ᆨི𠮷",
+   "terms": [
+    "ᆨི𠮷"
+   ],
+   "normalized": "カ̕株式会社ガ ᆨི𠮷",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      " ᆨི𠮷"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 336",
+   "text": "ςେ각़ǅ\r\n𠮷가ﬀカ़ßﬀーカｶ〜ς́İÅͅ﻿",
+   "query": "େ각",
+   "terms": [
+    "େ각"
+   ],
+   "normalized": "ςେ각़dž\r\n𠮷가ffカ़ßffーカカ〜ς́i̇åͅ﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "େ각़"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 337",
+   "text": "̂\r\nक़େß\rⅫﬃା～İ　",
+   "query": "ୗ가σ",
+   "terms": [
+    "ୗ가σ"
+   ],
+   "normalized": "̂\r\nक़େß\rxiiffiା~i̇ ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 338",
+   "text": "a가ﾟᄀ①ﬆେ1aİ\r\nｱb a①",
+   "query": "가ﾟᄀ",
+   "terms": [
+    "가゚ᄀ"
+   ],
+   "normalized": "a가゚ᄀ1stେ1ai̇\r\nアb a1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "가ﾟᄀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 339",
+   "text": "ﾞﾟe①̀ୗ\nσİི̂ß゚﻿",
+   "query": "Σİ",
+   "terms": [
+    "σi̇"
+   ],
+   "normalized": "゙゚e1̀ୗ\nσiི̇̂ß゚﻿",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "σİི̂"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 340",
+   "text": "eﾟ①̕ﾟ𠮷野ིǅི́\n़",
+   "query": "ི́",
+   "terms": [
+    "ི́"
+   ],
+   "normalized": "e゚1゚̕𠮷野ིdžི́\n़",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ǅི́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 341",
+   "text": "　ᅡ\r\nﾞßZྀ㍿〜़ཱςୗ̕野̀野़㍿ﾞガﾟ",
+   "query": "ﾞ",
+   "terms": [
+    "゙"
+   ],
+   "normalized": " ᅡ\r\n゙ßzྀ株式会社〜़ཱςୗ̕野̀野़株式会社゙ガ゚",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ﾞ",
+      "㍿ﾞ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 342",
+   "text": "া ﬃİßে𠮷ﬆガ",
+   "query": "ে",
+   "terms": [
+    "ে"
+   ],
+   "normalized": "া ffii̇ßে𠮷stガ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ে"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 343",
+   "text": "ﾟাΣﾞﬁᄀ野ིǅa\rー각\nİͅୗﬆ",
+   "query": "ୗﬆ",
+   "terms": [
+    "ୗst"
+   ],
+   "normalized": "゚াσ゙fiᄀ野ིdža\rー각\ni̇ͅୗst",
+   "hit": true,
+   "lines": [
+    {
+     "line": 3,
+     "matched": [
+      "İͅୗﬆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 344",
+   "text": "Aİカİσﾞ가ཱྀͅেbｱ̈́ı～ে　̀̂～aーͅ",
+   "query": "ｆbß",
+   "terms": [
+    "fbß"
+   ],
+   "normalized": "ai̇カi̇σ゙가ཱྀͅেbア̈́ı~ে ̀̂~aーͅ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 345",
+   "text": "AA野bͅeﾟßা",
+   "query": "SSা",
+   "terms": [
+    "ssা"
+   ],
+   "normalized": "aa野bͅe゚ßা",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 346",
+   "text": "ｆeéΣা각ℌᄀ﻿野ｱक",
+   "query": "ﬁେେ",
+   "terms": [
+    "fiେେ"
+   ],
+   "normalized": "feéσা각hᄀ﻿野アक",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 347",
+   "text": "̀Z़ིｆ각াﬁकक़ྀ̀〜ﾞ　각～ǅ",
+   "query": "〜ﾞ　각",
+   "terms": [
+    "〜゙",
+    "각"
+   ],
+   "normalized": "̀z़ིf각াfiकक़ྀ̀〜゙ 각~dž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "〜ﾞ",
+      "각া",
+      "각"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 348",
+   "text": "﻿ﾟİᄀaﬁﬁﬃ각각ྀ̣̀ℌ～Σ1",
+   "query": "ℌ～Σ1",
+   "terms": [
+    "h~σ1"
+   ],
+   "normalized": "﻿゚i̇ᄀafififfi각각ྀ̣̀h~σ1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ℌ～Σ1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 349",
+   "text": "Σ̣㍿゙ß각ßガ〜～ᄀﾟ　゚ᅡ\rୗⅫカℌﬀ①﻿ｶ",
+   "query": "Ⅻカℌ",
+   "terms": [
+    "xiiカh"
+   ],
+   "normalized": "σ̣株式会社゙ß각ßガ〜~ᄀ゚ ゚ᅡ\rୗxiiカhff1﻿カ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "Ⅻカℌ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 350",
+   "text": "゙ｶ\r\n㍿̈́ｰ1",
+   "query": "ß",
+   "terms": [
+    "ß"
+   ],
+   "normalized": "゙カ\r\n株式会社̈́ー1",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 351",
+   "text": "क़েı́　ྀı़゚ｆﬆe\nカᅡାｱ﻿각ｱカ ",
+   "query": "カıﾟ",
+   "terms": [
+    "カı゚"
+   ],
+   "normalized": "क़েı́ ྀı़゚fste\nカᅡାア﻿각アカ ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 352",
+   "text": "aｶﬁｰୋﾟི～ｆⅫᄀͅ①",
+   "query": "ི",
+   "terms": [
+    "ི"
+   ],
+   "normalized": "aカfiーୋ゚ི~fxiiᄀͅ1",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ୋﾟི"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 353",
+   "text": "\nｆ ̈́a ㍿ｰℌ野ｱｰｶে̣ı1ﬀ़～ﬀⅫＦେ",
+   "query": " ㍿ｰℌ",
+   "terms": [
+    "株式会社ーh"
+   ],
+   "normalized": "\nf ̈́a 株式会社ーh野アーカে̣ı1ff़~ffxiifେ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "㍿ｰℌ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 354",
+   "text": "İeᄀ①̕aেéb",
+   "query": "ÉB",
+   "terms": [
+    "éb"
+   ],
+   "normalized": "i̇eᄀ1̕aেéb",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "éb"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 355",
+   "text": "ℌ①é̈́1ͅᄀς～ﬆ～Å゚̕ーﬀେｱୗé",
+   "query": "ßྀ",
+   "terms": [
+    "ßྀ"
+   ],
+   "normalized": "h1é̈́1ͅᄀς~st~å゚̕ーffେアୗé",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 356",
+   "text": "Ｆে েℌ̈́क㍿Å̂ ̣Ⅻガ",
+   "query": "̈́क株式会社",
+   "terms": [
+    "̈́क株式会社"
+   ],
+   "normalized": "fে েḧ́क株式会社å̂ ̣xiiガ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 357",
+   "text": "ͅǅＦΣﬁßﾟaͅıℌ̕େ",
+   "query": "ͅıℌ̕",
+   "terms": [
+    "ͅıh̕"
+   ],
+   "normalized": "ͅdžfσfiß゚aͅıh̕େ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "aͅıℌ̕"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 358",
+   "text": "각1σé́ͅक\r\nﾟᅡ̣̕Ｆཱ①\rσﬆ̂েς̕ে",
+   "query": "Σ̕",
+   "terms": [
+    "σ̕"
+   ],
+   "normalized": "각1σé́ͅक\r\n゚ᅡ̣̕fཱ1\rσst̂েς̕ে",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 359",
+   "text": "\rᄀ野è",
+   "query": "ᄀ",
+   "terms": [
+    "ᄀ"
+   ],
+   "normalized": "\rᄀ野è",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ᄀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 360",
+   "text": "क़ᄀྀकeﾞǅ",
+   "query": "E゙DŽ",
+   "terms": [
+    "e゙dž"
+   ],
+   "normalized": "क़ᄀྀकe゙dž",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "eﾞǅ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 361",
+   "text": "̀각èZ̕a़ß",
+   "query": "aﾟ",
+   "terms": [
+    "a゚"
+   ],
+   "normalized": "̀각èz̕a़ß",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 362",
+   "text": "ガZﾞ𠮷ᄀ野",
+   "query": "ཱⅫᄀ",
+   "terms": [
+    "ཱxiiᄀ"
+   ],
+   "normalized": "ガz゙𠮷ᄀ野",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 363",
+   "text": "াﬀᅡ㍿가ྀﾟͅﬆ ガıßᄀé́াÅেσＦ̀क़",
+   "query": " ",
+   "terms": [],
+   "normalized": "াffᅡ株式会社가゚ྀͅst ガıßᄀé́াåেσf̀क़",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 364",
+   "text": "野ﬆ̀ﬀା",
+   "query": "A\r\n가",
+   "terms": [
+    "a",
+    "가"
+   ],
+   "normalized": "野st̀ffା",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 365",
+   "text": "ﬁZ﻿́가़1 ßǅ゙a𠮷ⅫAᆨྀᄀାı",
+   "query": "ーི",
+   "terms": [
+    "ーི"
+   ],
+   "normalized": "fiz﻿́가़1 ßdž゙a𠮷xiiaᆨྀᄀାı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 366",
+   "text": "İｶা①ⅫⅫ\r\n क़ｰ",
+   "query": "ᄀⅫ野",
+   "terms": [
+    "ᄀxii野"
+   ],
+   "normalized": "i̇カা1xiixii\r\n क़ー",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 367",
+   "text": "1Å～ Aﬁ가b̂ガbZ〜́가カେ﻿ᅡﬃｶାσ\r\n",
+   "query": "野",
+   "terms": [
+    "野"
+   ],
+   "normalized": "1å~ afi가b̂ガbz〜́가カେ﻿ᅡffiカାσ\r\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 368",
+   "text": "̕क़েA가ﬆﾟaﬁAﬃ𠮷̕ﾟकı\r\n",
+   "query": "A가ﬆ",
+   "terms": [
+    "a가st"
+   ],
+   "normalized": "̕क़েa가st゚afiaffi𠮷゚̕कı\r\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "A가ﬆﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 369",
+   "text": "゚aﬀ1ÅΣーﬀ野1ᅡᄀı",
+   "query": "ͅ﻿",
+   "terms": [
+    "ͅ"
+   ],
+   "normalized": "゚aff1åσーff野1ᅡᄀı",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 370",
+   "text": " ｆℌᄀＦǅﾟℌ́σᆨ̕ᆨガⅫ",
+   "query": "Ｆ",
+   "terms": [
+    "f"
+   ],
+   "normalized": " fhᄀfdž゚h́σᆨ̕ᆨガxii",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｆ",
+      "Ｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 371",
+   "text": "ーσ̕aୗı1A̕ \rིZaᄀ̕ﬀﬆ〜가〜̀ß",
+   "query": "̈́﻿́",
+   "terms": [
+    "̈́",
+    "́"
+   ],
+   "normalized": "ーσ̕aୗı1a̕ \rིzaᄀ̕ffst〜가〜̀ß",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 372",
+   "text": "̀ﾟིカ①Zୗ",
+   "query": "カ①",
+   "terms": [
+    "カ1"
+   ],
+   "normalized": "゚ི̀カ1zୗ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "カ①"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 373",
+   "text": "েé𠮷ıÅ가σÅﬁAﾟᆨ゙ྀাᆨ\rﾟྀ̀ℌZς",
+   "query": "1ﾟ",
+   "terms": [
+    "1゚"
+   ],
+   "normalized": "েé𠮷ıå가σåfia゚ᆨ゙ྀাᆨ\r゚ྀ̀hzς",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 374",
+   "text": "𠮷क़Aß𠮷～",
+   "query": "क़",
+   "terms": [
+    "क़"
+   ],
+   "normalized": "𠮷क़aß𠮷~",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "क़"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 375",
+   "text": "̣ାİᆨ가σ\r\n",
+   "query": "σͅー",
+   "terms": [
+    "σͅー"
+   ],
+   "normalized": "̣ାi̇ᆨ가σ\r\n",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 376",
+   "text": "1̕　ςaﾟﬀ̂\n゙aßガⅫeﬁྀ野ে ̈́̈́া",
+   "query": "Ｆ",
+   "terms": [
+    "f"
+   ],
+   "normalized": "1̕ ςa゚ff̂\n゙aßガxiiefiྀ野ে ̈́̈́া",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ﬀ̂",
+      "ﬀ̂"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "ﬁྀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 377",
+   "text": "aᆨＦ野ᅡﬆାｶାİa～ᄀâ़カ ̣̀eﾟΣ",
+   "query": "Σ",
+   "terms": [
+    "σ"
+   ],
+   "normalized": "aᆨf野ᅡstାカାi̇a~ᄀâ़カ ̣̀e゚σ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Σ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 378",
+   "text": "ıς각각ྀ ̀aσⅫ",
+   "query": "ς각각ྀ",
+   "terms": [
+    "ς각각ྀ"
+   ],
+   "normalized": "ıς각각ྀ ̀aσxii",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ς각각ྀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 379",
+   "text": "\r〜ାℌÅＦÅ가̀bक़ᅡﾟ゚̀̕ßÅ①ｱ",
+   "query": "Å",
+   "terms": [
+    "å"
+   ],
+   "normalized": "\r〜ାhåfå가̀bक़ᅡ゚゚̀̕ßå1ア",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "Å",
+      "Å",
+      "Å"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 380",
+   "text": "ﬁ̣1̀̈́İᄀİ ガe ﬀ각𠮷Ｆー",
+   "query": "1",
+   "terms": [
+    "1"
+   ],
+   "normalized": "fị1̀̈́i̇ᄀi̇ ガe ff각𠮷fー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "1̀̈́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 381",
+   "text": "ᄀZ\r\nིﬁﬁେﬁ㍿〜̀̕ｱＦー",
+   "query": "ｰ",
+   "terms": [
+    "ー"
+   ],
+   "normalized": "ᄀz\r\nིfifiେfi株式会社〜̀̕アfー",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "ー"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 382",
+   "text": "ıা̕ﬆǅ　েℌक़ーﬃⅫﬆིେς゙ℌ～Σक़\n",
+   "query": "～",
+   "terms": [
+    "~"
+   ],
+   "normalized": "ıা̕stdž েhक़ーffixiistིେς゙h~σक़\n",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "～"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 383",
+   "text": "〜कｰı\rﬀᄀᄀ",
+   "query": "ı\r",
+   "terms": [
+    "ı"
+   ],
+   "normalized": "〜कーı\rffᄀᄀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ı"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 384",
+   "text": "𠮷େẠ̊ͅeガカक़ྀ﻿",
+   "query": "﻿",
+   "terms": [],
+   "normalized": "𠮷େạ̊ͅeガカक़ྀ﻿",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 385",
+   "text": "Ⅻཱカ1゚①ｰ σ̣",
+   "query": "ཱ̣̈́",
+   "terms": [
+    "ཱ̣̈́"
+   ],
+   "normalized": "xiiཱカ1゚1ー σ̣",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 386",
+   "text": "AカﾟⅫ̀σǅΣÅᆨ﻿ﬁ〜াେーｆ가ℌେ①Σ",
+   "query": "େーｆ",
+   "terms": [
+    "େーf"
+   ],
+   "normalized": "aカ゚xiìσdžσåᆨ﻿fi〜াେーf가hେ1σ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "େーｆ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 387",
+   "text": "～ガেẐͅ﻿é㍿",
+   "query": "ﬃﬁ",
+   "terms": [
+    "ffifi"
+   ],
+   "normalized": "~ガেẑͅ﻿é株式会社",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 388",
+   "text": "ıéｱﾟ\r\nｱé",
+   "query": "\r\nア",
+   "terms": [
+    "ア"
+   ],
+   "normalized": "ıéア゚\r\nアé",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ｱﾟ"
+     ]
+    },
+    {
+     "line": 2,
+     "matched": [
+      "ｱ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 389",
+   "text": "가क़̣ﾞﬆＦéﬃİ̕\nकｰÅୗ𠮷",
+   "query": "　া野",
+   "terms": [
+    "া野"
+   ],
+   "normalized": "가क़゙̣stféffii̇̕\nकーåୗ𠮷",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 390",
+   "text": "σﬆᆨーbା㍿ﾟ़ི̈́ﬀℌß1́Zक़aﾞ",
+   "query": "ß1",
+   "terms": [
+    "ß1"
+   ],
+   "normalized": "σstᆨーbା株式会社़゚ི̈́ffhß1́zक़a゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ß1́"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 391",
+   "text": "́İ野ཱྀ\r\nཱི㍿가ﾟéक़ｆ𠮷क",
+   "query": "\nガ̈́",
+   "terms": [
+    "ガ̈́"
+   ],
+   "normalized": "́i̇野ཱྀ\r\nཱི株式会社가゚éक़f𠮷क",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 392",
+   "text": "\r\n ᆨᅡﾟେｰｶ̀σbାİǅカେカﾟ﻿ℌ㍿",
+   "query": "カﾟ﻿",
+   "terms": [
+    "カ゚"
+   ],
+   "normalized": "\r\n ᆨᅡ゚େーカ̀σbାi̇džカେカ゚﻿h株式会社",
+   "hit": true,
+   "lines": [
+    {
+     "line": 2,
+     "matched": [
+      "カﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 393",
+   "text": "1bZﬁガᅡ゙ᆨｆ㍿ͅ\r̀ͅ野ßﬆカͅେ가野",
+   "query": "Ιେ가野",
+   "terms": [
+    "ιେ가野"
+   ],
+   "normalized": "1bzfiガᅡ゙ᆨf株式会社ͅ\r̀ͅ野ßstカͅେ가野",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 394",
+   "text": "ᄀাཱ̣ﬃ﻿ÅେେেーǺྀ",
+   "query": "ーǺྀ",
+   "terms": [
+    "ーǻྀ"
+   ],
+   "normalized": "ᄀাཱ̣ffi﻿åେେেーǻྀ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "ーǺྀ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 395",
+   "text": "़ー가〜ﾟাᅡーིǅﬃσི﻿①Aͅaßﬀ",
+   "query": "각েÅ",
+   "terms": [
+    "각েå"
+   ],
+   "normalized": "़ー가〜゚াᅡーིdžffiσི﻿1aͅaßff",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 396",
+   "text": "़̈́̀Åᄀガ\nσ\n\r\nﾟ〜ﾞİZྀ～ﾟaﬀéཱ",
+   "query": "Zྀ～ﾟ",
+   "terms": [
+    "zྀ~゚"
+   ],
+   "normalized": "़̈́̀åᄀガ\nσ\n\r\n゚〜゙i̇zྀ~゚afféཱ",
+   "hit": true,
+   "lines": [
+    {
+     "line": 4,
+     "matched": [
+      "Zྀ～ﾟ"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "乱数 397",
+   "text": "ᄀσ̀a ",
+   "query": "া",
+   "terms": [
+    "া"
+   ],
+   "normalized": "ᄀσ̀a ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 398",
+   "text": "েσ̣～゚̀́①ǅeྀー́野ᄀ",
+   "query": "ﬁ～ー",
+   "terms": [
+    "fi~ー"
+   ],
+   "normalized": "েσ̣~゚̀́1džeྀー́野ᄀ",
+   "hit": false,
+   "lines": []
+  },
+  {
+   "name": "乱数 399",
+   "text": "̕कཱ野゚Z゙가\rΣﬀıｱ̂ﬁक\nﬆﾞ",
+   "query": "Z",
+   "terms": [
+    "z"
+   ],
+   "normalized": "̕कཱ野゚z゙가\rσffıア̂fiक\nst゙",
+   "hit": true,
+   "lines": [
+    {
+     "line": 1,
+     "matched": [
+      "Z゙"
+     ]
+    }
+   ]
+  }
+ ]
+}

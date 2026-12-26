@@ -1,0 +1,50 @@
+// 画面から呼べるアプリのコマンドの名前（C2。設計書 6.2）。
+//
+// `build.rs` が `include!` して `AppManifest::commands` に渡し、コマンドごとの権限（`allow-<名前>`）を生成する。
+// 製品コードからは使わない。`ipc::COMMANDS`（契約の一覧）と同じであることを `security` のテストで確かめている。
+// build.rs からも読むため、このファイルには `use` や属性を書かない。
+
+/// `AppManifest::commands` で宣言するコマンド（`ipc::COMMANDS` と同じ並び）
+pub const APP_COMMANDS: &[&str] = &[
+    "open_vault",
+    "pick_vault_folder",
+    "read_note",
+    "save_note",
+    "create_note",
+    "create_folder",
+    "rename_entry",
+    "update_links",
+    "preview_rename",
+    "trash_entry",
+    "save_attachment",
+    "open_attachment",
+    "reveal_in_explorer",
+    "open_external",
+    "search",
+    "get_tags",
+    "get_backlinks",
+    "resolve_link",
+    "list_note_names",
+    "get_settings",
+    "set_settings",
+    "get_vault_state",
+    "set_vault_state",
+    "take_file_window_requests",
+    "read_file",
+    "save_file",
+    "pick_file_save_path",
+    "close_file",
+    "save_file_attachment",
+    "open_file_link",
+    "resolve_file_image",
+    "reveal_file_attachment",
+    "open_file_folder_as_vault",
+    "hand_over_file_to_vault",
+    "pick_files_to_open",
+    "create_new_file",
+    "get_file_mode_state",
+    "set_file_mode_state",
+    "take_vault_window_requests",
+    "report_vault_window_request",
+    "focus_if_open_in_file_mode",
+];

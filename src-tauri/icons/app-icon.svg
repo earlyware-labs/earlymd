@@ -1,0 +1,6 @@
+<!-- EarlyMD のアイコンの元（IC1、2026-12-19。RN2 の紺地に白の「MD」から、フォルダとファイルの線画に変えた。案 B）。256 px の形。64 px 以上（64・128・256・512・1024 px）はこの形を縮める。16・24・32・48 px は大きさごとの元（app-icon-16.svg など）から作る。左上にフォルダ、右下に角を折ったファイルの線画。前のファイルが後ろのフォルダの線を隠す（mask）。背景は透明、塗りは無い。色はデザイントークンだけ：フォルダ 留紺（brand.primary）#1B2A4A、ファイル 茜（brand.accent）#B7282E、線の外側の縁取り 胡粉（neutral.base-bg）#FFFFFC。フォントは使わない。scripts/icons/build.ts で src-tauri/icons/ の画像を作る -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256"><rect width="256" height="256" fill="#fff"/><rect x="88" y="88" width="152" height="152" fill="#000"/></mask></defs>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round" mask="url(#m)"><path d="M24,160 V32 H80 L112,64 H160 V160 H24 Z" stroke="#FFFFFC" stroke-width="32"/><path d="M24,160 V32 H80 L112,64 H160 V160 H24 Z" stroke="#1B2A4A" stroke-width="16"/></g>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M104,104 H184 L224,144 V224 H104 V104 Z" stroke="#FFFFFC" stroke-width="32"/><path d="M184,104 V144 H224" stroke="#FFFFFC" stroke-width="32"/><path d="M104,104 H184 L224,144 V224 H104 V104 Z" stroke="#B7282E" stroke-width="16"/><path d="M184,104 V144 H224" stroke="#B7282E" stroke-width="16"/></g>
+</svg>

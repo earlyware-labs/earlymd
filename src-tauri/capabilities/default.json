@@ -1,0 +1,40 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "メインウィンドウ（Vault のウィンドウ）の権限（C2、設計書 6.2）。Vault のコマンドすべてと、Vault のウィンドウへの頼みのコマンド（FM1）、イベントの受け取り（listen・unlisten）、終了処理のウィンドウの破棄（destroy）だけを許可する。ファイルモードのコマンドは許可しない。理由は C2・FM1 の記録",
+  "windows": [
+    "main"
+  ],
+  "local": true,
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-destroy",
+    "allow-open-vault",
+    "allow-pick-vault-folder",
+    "allow-read-note",
+    "allow-save-note",
+    "allow-create-note",
+    "allow-create-folder",
+    "allow-rename-entry",
+    "allow-update-links",
+    "allow-preview-rename",
+    "allow-trash-entry",
+    "allow-save-attachment",
+    "allow-open-attachment",
+    "allow-reveal-in-explorer",
+    "allow-open-external",
+    "allow-search",
+    "allow-get-tags",
+    "allow-get-backlinks",
+    "allow-resolve-link",
+    "allow-list-note-names",
+    "allow-get-settings",
+    "allow-set-settings",
+    "allow-get-vault-state",
+    "allow-set-vault-state",
+    "allow-take-vault-window-requests",
+    "allow-report-vault-window-request",
+    "allow-focus-if-open-in-file-mode"
+  ]
+}

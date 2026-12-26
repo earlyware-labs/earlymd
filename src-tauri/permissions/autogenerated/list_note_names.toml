@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-note-names"
+description = "Enables the list_note_names command without any pre-configured scope."
+commands.allow = ["list_note_names"]
+
+[[permission]]
+identifier = "deny-list-note-names"
+description = "Denies the list_note_names command without any pre-configured scope."
+commands.deny = ["list_note_names"]

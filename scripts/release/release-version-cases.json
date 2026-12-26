@@ -1,0 +1,44 @@
+{
+  "$comment": "表示用の版の規則の共通の境界値（R1d）。scripts/release/version.test.ts（TS）・src-tauri/src/release_version.rs のテスト（Rust）・scripts/release/release-version.test.ts（PowerShell）がすべて同じ表で確かめる。規則：候補の名前は空（正式版）か、識別子をドットでつないだもの。各識別子は「数字だけ（0 以外は先頭に 0 を付けない）」か「英字で始まり、英数字とハイフンが続く」もの（SemVer のプレリリースより狭い）。版の番号は x.y.z（各数は 0 以外は先頭に 0 を付けない）",
+  "validCandidates": ["", "rc1", "rc2", "rc10", "beta.1", "0", "10", "rc-2", "a", "A1-b.2", "rc2.0"],
+  "invalidCandidates": [
+    "-rc2", "rc 2", "rc2.", ".rc2", "rc..2", "rc2+build", "01", "00", "1a", "1-2", "rc_2", "ｒｃ2", "rc２",
+    " rc2", "rc2 ", "rc2\n", "\nrc2", "rc2\r\n", "rc2\r", "rc2\t", "rc2\u0000", "rc2/", "rc2=", "."
+  ],
+  "validVersions": ["1.0.0", "0.0.0", "10.20.30"],
+  "invalidVersions": ["", "1.0", "1.0.0.0", "v1.0.0", "01.0.0", "1.00.0", "1.0.0-rc2", " 1.0.0", "1.0.0\n", "1.0.0 ", "１.0.0"],
+  "$commentMarkers": "目印の境界（R1d）。jsMarkerCases は画面の出力（TS・Rust・PowerShell が同じ判定）：目印は引用符で囲まれた文字列リテラル全体で、値は英数字・ドット・ハイフンだけ。exeMarkerCases は exe（PowerShell）：目印は NUL + 前置き + 値 + NUL のレコード。どちらも、前置きが現れる箇所で形が違うものは malformed に数える旧名の前置き（EW_NOTES_DISPLAY_VERSION=。rc8 まで）は目印として数えない（目印が無いのと同じ。RN2）。",
+  "jsMarkerCases": [
+    { "code": "var a=\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2\";", "values": ["1.0.0-rc2"], "malformed": 0 },
+    { "code": "so=`EARLYMD_DISPLAY_VERSION=1.0.0`,c=so.slice(1)", "values": ["1.0.0"], "malformed": 0 },
+    { "code": "x='EARLYMD_DISPLAY_VERSION=12.3.40-beta.1'", "values": ["12.3.40-beta.1"], "malformed": 0 },
+    { "code": "\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2\" `EARLYMD_DISPLAY_VERSION=1.0.0-rc2`", "values": ["1.0.0-rc2", "1.0.0-rc2"], "malformed": 0 },
+    { "code": "var t=\"EarlyMD 1.0.0 dep 1.0.0-beta.1 old 1.0.0-rc1\";", "values": [], "malformed": 0 },
+    { "code": "\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2+local\"", "values": [], "malformed": 1 },
+    { "code": "\"XEARLYMD_DISPLAY_VERSION=1.0.0-rc2\"", "values": [], "malformed": 1 },
+    { "code": "\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2 \"", "values": [], "malformed": 1 },
+    { "code": "\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2'", "values": [], "malformed": 1 },
+    { "code": "\"EARLYMD_DISPLAY_VERSION=\"", "values": [], "malformed": 1 },
+    { "code": "x=EARLYMD_DISPLAY_VERSION=1.0.0;", "values": [], "malformed": 1 },
+    { "code": "EARLYMD_DISPLAY_VERSION=1.0.0", "values": [], "malformed": 1 },
+    { "code": "\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2\" \"EARLYMD_DISPLAY_VERSION=1.0.0-rc2+x\"", "values": ["1.0.0-rc2"], "malformed": 1 },
+    { "code": "var a=\"EW_NOTES_DISPLAY_VERSION=1.0.0-rc9\";", "values": [], "malformed": 0 }
+  ],
+  "exeMarkerCases": [
+    { "text": "MZ\u0000EARLYMD_DISPLAY_VERSION=1.0.0-rc2\u0000junk", "values": ["1.0.0-rc2"], "malformed": 0 },
+    { "text": "\u0000EARLYMD_DISPLAY_VERSION=1.0.0\u0000", "values": ["1.0.0"], "malformed": 0 },
+    { "text": "MZ EarlyMD 1.0.0-rc2 1.0.0", "values": [], "malformed": 0 },
+    { "text": "\u0000XEARLYMD_DISPLAY_VERSION=1.0.0-rc2\u0000", "values": [], "malformed": 1 },
+    { "text": "XEARLYMD_DISPLAY_VERSION=1.0.0-rc2\u0000", "values": [], "malformed": 1 },
+    { "text": "\u0000EARLYMD_DISPLAY_VERSION=1.0.0-rc2+local\u0000", "values": [], "malformed": 1 },
+    { "text": "\u0000EARLYMD_DISPLAY_VERSION=1.0.0-rc2", "values": [], "malformed": 1 },
+    { "text": "\"EARLYMD_DISPLAY_VERSION=1.0.0-rc2\"", "values": [], "malformed": 1 },
+    { "text": "\u0000EARLYMD_DISPLAY_VERSION=\u0000", "values": [], "malformed": 1 },
+    { "text": "MZ\u0000EW_NOTES_DISPLAY_VERSION=1.0.0-rc9\u0000junk", "values": [], "malformed": 0 }
+  ],
+  "displays": [
+    { "version": "1.0.0", "candidate": "rc2", "display": "1.0.0-rc2" },
+    { "version": "1.0.0", "candidate": "", "display": "1.0.0" },
+    { "version": "12.3.40", "candidate": "beta.1", "display": "12.3.40-beta.1" }
+  ]
+}

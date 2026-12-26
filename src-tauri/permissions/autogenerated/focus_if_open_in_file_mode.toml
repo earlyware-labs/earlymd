@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-focus-if-open-in-file-mode"
+description = "Enables the focus_if_open_in_file_mode command without any pre-configured scope."
+commands.allow = ["focus_if_open_in_file_mode"]
+
+[[permission]]
+identifier = "deny-focus-if-open-in-file-mode"
+description = "Denies the focus_if_open_in_file_mode command without any pre-configured scope."
+commands.deny = ["focus_if_open_in_file_mode"]

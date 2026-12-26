@@ -1,0 +1,320 @@
+/*
+  操作の部品（ボタン・入力欄・チェックボックス）と、CodeMirror の検索のパネル・リンクの候補の見た目（DS2。設計書 12.11.7）。
+  色と形は部品の決まりに合わせる。
+  - 色は Shell.svelte の変数（DS1 で入れた、トークンから取った値）だけを使い、新しい色は作らない。透過で濃淡を作らない。
+  - ボタンは役割で種類を選ぶ：主操作＝btn-primary、取消・ほかの選択肢＝btn-outline、ツールバー・パネルの中＝btn-ghost か btn-outline、
+    破壊的な操作＝btn-danger、補助＝btn-secondary。茜の CTA（accent）は使わない（エディタの画面に「最重要の行動」が無い）。
+  - 大きさはボタン（高さ 36px・水平 16px・14px semibold・角丸 8px）と sm（28px・12px・13px）・lg（44px・22px・15px）。
+  - フォーカスの輪は Shell.svelte の :focus-visible（縹 2px・offset 2px）。ここでは消さない。
+  - CodeMirror の部品（.cm-button・.cm-textfield・.cm-panels・.cm-tooltip）は、CodeMirror が後から入れる既定のテーマ（詳しさ 0,2,0〜0,3,2）に
+    勝つように、.cm-editor を前に付けて詳しさを上げている。
+  - ハイコントラスト（forced-colors）では、OS の色で描かれる。枠の無いボタンには枠を付け、チェックボックスは OS の部品に戻す（末尾）。
+*/
+
+/* ── ボタン ── */
+.btn,
+.cm-editor .cm-panels .cm-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 16px;
+  border: 1.5px solid transparent; /* border-width.thick（outline・secondary の枠。ほかの種類は透明で、大きさを揃える） */
+  border-radius: 8px; /* radius.md */
+  background: transparent;
+  background-image: none; /* CodeMirror の既定のグラデーションを消す */
+  color: var(--heading);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  vertical-align: middle;
+  cursor: pointer;
+  transition:
+    background-color 200ms cubic-bezier(0.2, 0, 0, 1),
+    border-color 200ms cubic-bezier(0.2, 0, 0, 1); /* motion.duration-base・motion.easing */
+}
+.btn-sm,
+.cm-editor .cm-panels .cm-button {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.btn-lg {
+  height: 44px;
+  padding: 0 22px;
+  font-size: 15px;
+}
+
+/* primary：留紺の面＋胡粉の文字（ダークは胡粉の面＋留紺の文字）。hover は一段濃く（ダークは留紺・極淡） */
+.btn-primary {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+/* outline：透明の面＋留紺の文字と 1.5px の枠（ダークは胡粉）。取消・ほかの選択肢。検索のパネルのボタンもこれ */
+.btn-outline,
+.cm-editor .cm-panels .cm-button {
+  border-color: var(--heading);
+  color: var(--heading);
+}
+/* ghost：透明の面＋留紺の文字、枠なし。ツールバー・通知の閉じる */
+.btn-ghost {
+  color: var(--heading);
+}
+/* outline・ghost の hover は留紺・極淡の地（--hover。メニュー・ダイアログ・通知の中では、地より一段下げた --hover-raised になる） */
+.btn-outline:hover:not(:disabled),
+.btn-ghost:hover:not(:disabled),
+.cm-editor .cm-panels .cm-button:hover {
+  background: var(--hover);
+}
+/* secondary：透明の面＋千歳緑の文字と枠（ダークは千歳緑・ダーク用）。hover は千歳緑・極淡（ダークは千歳緑の container） */
+.btn-secondary {
+  border-color: var(--secondary);
+  color: var(--secondary);
+}
+.btn-secondary:hover:not(:disabled) {
+  background: var(--secondary-hover-bg);
+}
+/* danger：品紅の面＋胡粉の文字（ダークは品紅・ダーク用の面＋留紺・濃の文字）。hover は品紅・濃（ダークは品紅・極淡） */
+.btn-danger {
+  background: var(--error);
+  color: var(--on-error);
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+}
+/* 押下：hover の色のまま 1px 下げる（ガイドラインに押下の色は無いので、新しい色を作らずに形で示す） */
+.btn:active:not(:disabled),
+.cm-editor .cm-panels .cm-button:active,
+.cm-editor .cm-panel.cm-search button[name="close"]:active {
+  translate: 0 1px;
+  background-image: none;
+}
+/* 無効：留紺・極淡の面＋銀鼠の文字、枠なし（ダークは #475470 の面＋#7C8799）。透過で表現しない。 */
+.btn:disabled,
+.cm-editor .cm-panels .cm-button:disabled {
+  background: var(--disabled-bg);
+  border-color: transparent;
+  color: var(--disabled-fg);
+  cursor: not-allowed;
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .cm-editor .cm-panels .cm-button {
+    transition: none;
+  }
+}
+
+/* メニュー・ダイアログ・通知（raised の面）の中の hover は一段下げた地にする（ダークでは --hover が raised と同じ色のため。DS1） */
+dialog {
+  --hover: var(--hover-raised);
+}
+
+/* ── 入力欄（text・search） ── */
+/* 地 純白（ダークは raised）・枠 銀鼠 1px（ダークは #475470）・角丸 4px・高さ 36px（sm 28px）・文字 墨・プレースホルダ 鈍色（Shell.svelte） */
+.input,
+.cm-editor .cm-panels .cm-textfield {
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px; /* radius.sm */
+  background: var(--raised);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  vertical-align: middle;
+}
+.input-sm,
+.cm-editor .cm-panels .cm-textfield {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+/* focus：枠を留紺（ダークは胡粉）にし、縹 2px の輪（offset 2px） */
+.input:focus,
+.cm-editor .cm-panels .cm-textfield:focus {
+  border-color: var(--heading);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+/* error：枠を品紅（ダークは品紅・ダーク用） */
+.input.invalid {
+  border-color: var(--error);
+}
+/* disabled：地 生成り（ダークは留紺）・文字 鈍色 */
+.input:disabled {
+  background: var(--pane-bg);
+  color: var(--muted);
+}
+
+/* ── チェックボックス ── */
+/* 18px・角丸 4px。未選択は枠だけ、選択は留紺の面＋胡粉の印（ダークは胡粉の面＋留紺の印）。
+   枠は鈍色（ダークは #AEB7C7）：ガイドラインの銀鼠は白地の上で 2.92:1 と部品の 3:1 に足りないため、エディタのタスクのチェックボックス（DS1）と同じ色にした */
+input[type="checkbox"] {
+  appearance: none;
+  box-sizing: border-box;
+  display: inline-grid;
+  place-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid var(--muted);
+  border-radius: 4px; /* radius.sm */
+  background: var(--raised);
+  vertical-align: middle;
+  cursor: pointer;
+}
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--heading);
+}
+input[type="checkbox"]:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border: solid var(--on-primary);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+input[type="checkbox"]:disabled {
+  background: var(--disabled-bg);
+  border-color: var(--disabled-fg);
+  cursor: not-allowed;
+}
+input[type="checkbox"]:checked:disabled::after {
+  border-color: var(--disabled-fg);
+}
+
+/* ── CodeMirror の検索・置換のパネル（と、行の移動などのパネル） ── */
+/* 地は生成り（ダークは留紺）＝ペインと同じ段、下に区切りの線 */
+.cm-editor .cm-panels.cm-panels-top,
+.cm-editor .cm-panels.cm-panels-bottom {
+  background: var(--pane-bg);
+  color: var(--fg);
+  border-color: var(--border);
+}
+.cm-editor .cm-panels.cm-panels-top {
+  border-bottom: 1px solid var(--border);
+}
+.cm-editor .cm-panels.cm-panels-bottom {
+  border-top: 1px solid var(--border);
+}
+/* 1 行目の右端に閉じる（×。28px。CodeMirror が右上に重ねて置く）の場所を空ける（CodeMirror の既定は空けておらず、行の最後の部品が
+   × の下に入ることがある）。パネル全体の右の余白にすると 2 行目以降も短くなって折れやすくなるので、1 行目の高さだけの浮動の箱で空ける */
+.cm-editor .cm-panel.cm-search::before {
+  content: "";
+  float: right;
+  width: 28px;
+  height: 30px;
+}
+/* 部品の幅と間を詰める（ガイドラインの sm のボタンの水平の余白 12px を 8px にし、欄の幅を 112px にした）。DS2 の前の 1 行目（欄・ボタン 3 つ・
+   チェックボックス 3 つ）は 650px、2 行目は 306px あれば 1 行に入った。sm の文字（13px）にしても、これより長くして折れやすくしないため（設計書 12.11.7）。
+   CodeMirror の既定（.ͼ1 .cm-panel.cm-search input など。後から入る）に勝つよう .cm-panels を足して詳しさを上げる */
+.cm-editor .cm-panels .cm-panel.cm-search input,
+.cm-editor .cm-panels .cm-panel.cm-search button,
+.cm-editor .cm-panels .cm-panel.cm-search label {
+  margin: 2px 6px 2px 0;
+}
+.cm-editor .cm-panels .cm-panel.cm-search input[type="checkbox"] {
+  margin: 0;
+}
+.cm-editor .cm-panels .cm-panel.cm-search .cm-textfield {
+  width: 112px;
+}
+.cm-editor .cm-panels .cm-panel.cm-search .cm-button {
+  padding: 0 8px;
+}
+.cm-editor .cm-panels .cm-panel.cm-search button[name="close"] {
+  margin: 0;
+}
+.cm-editor .cm-panel.cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  vertical-align: middle;
+}
+/* 閉じる（×）は ghost の小さな四角 */
+.cm-editor .cm-panel.cm-search button[name="close"] {
+  top: 2px;
+  width: 28px;
+  height: 28px;
+  border: 1.5px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--heading);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cm-editor .cm-panel.cm-search button[name="close"]:hover {
+  background: var(--hover);
+}
+
+/* ── リンクの候補（@codemirror/autocomplete）：メニューと同じ地・枠・角丸・影・字、選んでいる項目は hover と同じ地 ── */
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete {
+  background: var(--raised);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 8px; /* radius.md（DS3） */
+  box-shadow: var(--shadow-sm); /* shadow.sm（ドロップダウン。ダークは影なし。DS3） */
+  overflow: hidden;
+}
+/* 字はメニューと同じ UI のフォントの 14px（FS1。DS3 では 13px。CodeMirror の既定は monospace。ノートの名前はコードでないので。DS3）。
+   CodeMirror の既定（.ͼ… .cm-tooltip.cm-tooltip-autocomplete > ul、詳しさ 0,3,1）に勝つよう [role] で詳しさを上げる */
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul[role="listbox"] {
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+/* 選んでいる項目：留紺・極淡の地＋留紺の文字（ダークは一段下げた地＋胡粉。ドロップダウンの選択中の形）。
+   semibold にはしない（キーで項目を移るたびに字の幅が変わり、一覧の幅が揺れるため。DS3） */
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: var(--hover-raised);
+  color: var(--heading);
+}
+
+/* ── ハイコントラスト（forced-colors） ── */
+@media (forced-colors: active) {
+  /* 枠の無いボタンも、OS のボタンの文字の色で枠を描く（面の色は OS が決めるので、ボタンの形が分かるように） */
+  .btn,
+  .cm-editor .cm-panels .cm-button,
+  .cm-editor .cm-panel.cm-search button[name="close"] {
+    border-color: ButtonText;
+  }
+  .btn:disabled,
+  .cm-editor .cm-panels .cm-button:disabled {
+    border-color: GrayText;
+    color: GrayText;
+  }
+  /* チェックボックスは OS の部品に戻す（面の色が OS の色に置き換わり、選択の印が見えなくなるため） */
+  input[type="checkbox"] {
+    appearance: auto;
+    box-sizing: revert;
+    display: revert;
+    place-content: revert;
+    width: revert;
+    height: revert;
+    border: revert;
+    border-radius: revert;
+    background: revert;
+  }
+  input[type="checkbox"]:checked::after {
+    content: none;
+  }
+  /* リンクの候補の選んでいる項目：地の色は OS の色で塗りつぶされて分からなくなるので、OS の選択の色で示す */
+  .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+}

@@ -1,0 +1,3089 @@
+//! Vault の監視（A4、設計書 8.5）のテスト。
+//!
+//! ファイルはすべてテスト用の一時フォルダ（`%TEMP%\earlymd-a4-test-*`）の中に作り、終わったら消す。
+//!
+//! - **処理役のテスト**：処理役（`Worker`）をスレッドなしで作り、知らせと時刻（`handle`・`tick`）を
+//!   テストが与えて動かす。集約の境界・再走査の順序・走査中の通知・走査の失敗・書き換え中の保留を、
+//!   実時間やマシンの速さによらず確かめる。走査の途中の出来事は差し込み口（`scan_hook`）で起こす。
+//! - **実際の監視のテスト**（Windows だけ）：`ReadDirectoryChangesW` を使い、最後に一覧が一致することを見る。
+//!
+//! 画面のファイル一覧は、届いたイベントを当てはめた一覧（`Model`）で表し、実際の走査の結果と比べる
+//! （完了条件「大量のファイルのコピーで通知があふれても、ファイル一覧が実際と一致する」）。
+
+use super::*;
+use crate::fs_ops::{create_note_in, create_note_watched, read_note_in, save_note_watched};
+use crate::ipc::commands::{SaveNoteArgs, SaveOutcome};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+// ───────────── 準備 ─────────────
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// テスト用の一時フォルダ。中に `vault`（Vault）と `outside`（Vault の外）を作る。落とすと全体を消す
+struct Sandbox {
+    base: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "earlymd-a4-test-{}-{}-{nanos}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(base.join("vault")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        Sandbox { base }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.base.join("vault")
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir().join(rel)
+    }
+
+    /// Vault の中にファイルを書く（親フォルダも作る）
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.path(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn vault(&self) -> Arc<Vault> {
+        Arc::new(Vault::open(self.dir().to_str().unwrap()).unwrap())
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn vp(s: &str) -> VaultPath {
+    VaultPath(s.into())
+}
+
+/// 届いたイベント
+#[derive(Debug, Clone)]
+enum Event {
+    Changed(Vec<VaultChange>),
+    Rescan(VaultRescanPayload),
+}
+
+/// 届いたイベントを、付いていた Vault の番号とともに記録する
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<(u64, Event)>>>);
+
+impl EventSink for Recorder {
+    fn changed(&self, payload: VaultChangedPayload) {
+        lock(&self.0).push((payload.session, Event::Changed(payload.changes)));
+    }
+
+    fn rescan(&self, payload: VaultRescanPayload) {
+        let session = match &payload {
+            VaultRescanPayload::Started { session, .. }
+            | VaultRescanPayload::Finished { session, .. } => *session,
+        };
+        lock(&self.0).push((session, Event::Rescan(payload)));
+    }
+}
+
+/// 索引の更新（`IndexedSink`）の代わり：記録したうえで、作成・変更されたノートを読み、その指紋を返す
+/// （製品では、索引が `created`・`modified` のノートを読み、その指紋で写しの未計算の SHA-256 が埋まる。O2）
+struct IndexLike {
+    recorder: Recorder,
+    vault: Arc<Vault>,
+}
+
+impl EventSink for IndexLike {
+    fn changed(&self, payload: VaultChangedPayload) {
+        self.changed_and_read(payload);
+    }
+
+    fn rescan(&self, payload: VaultRescanPayload) {
+        self.recorder.rescan(payload);
+    }
+
+    fn changed_and_read(&self, payload: VaultChangedPayload) -> Vec<(VaultPath, Fingerprint)> {
+        let read = payload
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                VaultChange::Created {
+                    path,
+                    kind: EntryKind::Note,
+                    ..
+                }
+                | VaultChange::Modified { path, .. } => read_note_in(&self.vault, path)
+                    .ok()
+                    .map(|n| (path.clone(), n.fingerprint)),
+                _ => None,
+            })
+            .collect();
+        self.recorder.changed(payload);
+        read
+    }
+}
+
+impl Recorder {
+    /// 届いたイベントに付いていた Vault の番号（届いた順）
+    fn sessions(&self) -> Vec<u64> {
+        lock(&self.0).iter().map(|(s, _)| *s).collect()
+    }
+
+    /// 届いたイベント（`vault-changed` の日時は null にする。TS1 の前のテストは日時によらずに比べる）
+    fn events(&self) -> Vec<Event> {
+        self.timed_events()
+            .into_iter()
+            .map(|e| match e {
+                Event::Changed(list) => {
+                    Event::Changed(list.into_iter().map(VaultChange::without_times).collect())
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    /// 届いたイベント（日時つき。TS1）
+    fn timed_events(&self) -> Vec<Event> {
+        lock(&self.0).iter().map(|(_, e)| e.clone()).collect()
+    }
+
+    /// `vault-changed` の変更を届いた順に並べたもの（日時は null にする。日時は `timed_changes` で確かめる）
+    fn changes(&self) -> Vec<VaultChange> {
+        self.timed_changes()
+            .into_iter()
+            .map(VaultChange::without_times)
+            .collect()
+    }
+
+    /// `vault-changed` の変更を届いた順に並べたもの（日時つき。TS1）
+    fn timed_changes(&self) -> Vec<VaultChange> {
+        self.timed_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Changed(list) => Some(list),
+                Event::Rescan(_) => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn count(&self) -> usize {
+        lock(&self.0).len()
+    }
+
+    fn clear(&self) {
+        lock(&self.0).clear();
+    }
+
+    fn finished(&self) -> usize {
+        self.events()
+            .iter()
+            .filter(|e| matches!(e, Event::Rescan(VaultRescanPayload::Finished { .. })))
+            .count()
+    }
+
+    /// 新しいイベントが `quiet` の間届かなくなるまで待つ（実際の監視のテスト用）
+    fn settle(&self, quiet: Duration) {
+        let mut last = self.count();
+        let mut since = Instant::now();
+        let limit = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = self.count();
+            if now != last {
+                last = now;
+                since = Instant::now();
+            } else if since.elapsed() >= quiet {
+                return;
+            }
+        }
+        panic!("イベントが止まらない");
+    }
+}
+
+/// 条件が成り立つまで待つ（成り立てば true。実際の監視のテスト用）
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let limit = Instant::now() + timeout;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 画面のファイル一覧（`open_vault` の一覧に、届いたイベントを当てはめたもの）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Model(BTreeMap<String, (String, EntryKind)>);
+
+impl Model {
+    fn new(entries: &[FileEntry]) -> Model {
+        Model(
+            entries
+                .iter()
+                .map(|e| (e.path.key(), (e.path.0.clone(), e.kind)))
+                .collect(),
+        )
+    }
+
+    fn remove_tree(&mut self, path: &VaultPath) {
+        let k = path.key();
+        let prefix = format!("{k}/");
+        self.0
+            .retain(|key, _| *key != k && !key.starts_with(&prefix));
+    }
+
+    fn apply(&mut self, event: &Event) {
+        match event {
+            Event::Changed(list) => {
+                for change in list {
+                    match change {
+                        VaultChange::Created { path, kind, .. } => {
+                            self.0.insert(path.key(), (path.0.clone(), *kind));
+                        }
+                        VaultChange::Removed { path, .. } => self.remove_tree(path),
+                        VaultChange::Renamed { from, to, .. } => {
+                            let k = from.key();
+                            let prefix = format!("{k}/");
+                            let depth = from.0.split('/').count();
+                            let moved: Vec<(String, EntryKind)> = self
+                                .0
+                                .iter()
+                                .filter(|(key, _)| **key == k || key.starts_with(&prefix))
+                                .map(|(_, (p, kind))| {
+                                    let rest: Vec<&str> = p.split('/').skip(depth).collect();
+                                    let new = if rest.is_empty() {
+                                        to.0.clone()
+                                    } else {
+                                        format!("{}/{}", to.0, rest.join("/"))
+                                    };
+                                    (new, *kind)
+                                })
+                                .collect();
+                            self.remove_tree(from);
+                            for (p, kind) in moved {
+                                self.0.insert(vp(&p).key(), (p, kind));
+                            }
+                        }
+                        VaultChange::Modified { .. } => {}
+                    }
+                }
+            }
+            Event::Rescan(VaultRescanPayload::Finished { entries, .. }) => {
+                *self = Model::new(entries)
+            }
+            Event::Rescan(VaultRescanPayload::Started { .. }) => {}
+        }
+    }
+
+    /// 最初の一覧に、記録したイベントをすべて当てはめたもの
+    fn replay(initial: &[FileEntry], recorder: &Recorder) -> Model {
+        let mut model = Model::new(initial);
+        for event in recorder.events() {
+            model.apply(&event);
+        }
+        model
+    }
+}
+
+/// 実際の Vault の一覧（A1 の走査）
+fn actual(vault: &Vault) -> Model {
+    Model::new(&vault.scan().unwrap().entries)
+}
+
+fn disk_fp(sb: &Sandbox, rel: &str) -> Fingerprint {
+    disk_fingerprint(&sb.path(rel)).unwrap().unwrap()
+}
+
+fn has_created(changes: &[VaultChange], rel: &str, kind: EntryKind, origin: ChangeOrigin) -> bool {
+    changes.iter().any(|c| {
+        matches!(c, VaultChange::Created { path, kind: k, origin: o, .. }
+            if path.0 == rel && *k == kind && *o == origin)
+    })
+}
+
+/// 変更が触れているパス
+fn paths_of(change: &VaultChange) -> Vec<String> {
+    match change {
+        VaultChange::Created { path, .. }
+        | VaultChange::Modified { path, .. }
+        | VaultChange::Removed { path, .. } => vec![path.0.clone()],
+        VaultChange::Renamed { from, to, .. } => vec![from.0.clone(), to.0.clone()],
+    }
+}
+
+fn change(action: Action, rel: &str) -> Raw {
+    Raw::Changes(vec![RawChange {
+        action,
+        rel: rel.into(),
+    }])
+}
+
+const LONG: Duration = Duration::from_secs(30);
+
+// ───────────── 処理役をテストが動かす ─────────────
+
+/// テストが知らせと時刻を与えて動かす処理役
+struct Driven {
+    worker: Worker,
+    /// 処理役の受け口へ送る（読み取り・操作の結果の代わり）
+    tx: Sender<Msg>,
+    recorder: Recorder,
+    vault: Arc<Vault>,
+    /// テストの時刻の起点
+    t0: Instant,
+}
+
+impl Driven {
+    /// 写しを受け取る前の処理役（Vault の番号は 42）
+    fn new(sb: &Sandbox) -> Driven {
+        let mut vault = Vault::open(sb.dir().to_str().unwrap()).unwrap();
+        vault.set_session_for_test(42);
+        let vault = Arc::new(vault);
+        let recorder = Recorder::default();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::new(
+            Arc::clone(&vault),
+            Arc::new(IndexLike {
+                recorder: recorder.clone(),
+                vault: Arc::clone(&vault),
+            }),
+            Arc::new(Shared::default()),
+            rx,
+        );
+        Driven {
+            worker,
+            tx,
+            recorder,
+            vault,
+            t0: Instant::now(),
+        }
+    }
+
+    /// 今の Vault の走査の結果から作った写しを受け取り、索引の作成がノートの指紋を埋めた後の処理役
+    /// （開いた後の普段の状態。O2 より前の、写しが初めから指紋を持っていた状態と同じ）
+    fn installed(sb: &Sandbox) -> Driven {
+        let mut d = Driven::unfilled(sb);
+        let read = d.note_fingerprints();
+        assert!(d.worker.handle(Msg::Fill(read), d.t0));
+        d
+    }
+
+    /// 写しを受け取った直後（ノートの SHA-256 が未計算。索引の作成が終わる前）の処理役
+    fn unfilled(sb: &Sandbox) -> Driven {
+        let mut d = Driven::new(sb);
+        let snapshot = snapshot_of(&d.vault, &d.vault.scan().unwrap().entries);
+        d.worker.handle(Msg::Install(snapshot), d.t0);
+        d
+    }
+
+    /// 今のディスクのノートの指紋（索引の作成が読むものと同じ）
+    fn note_fingerprints(&self) -> Vec<(VaultPath, Fingerprint)> {
+        self.vault
+            .scan()
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::Note)
+            .map(|e| {
+                let fp = read_note_in(&self.vault, &e.path).unwrap().fingerprint;
+                (e.path, fp)
+            })
+            .collect()
+    }
+
+    /// 写しのそのパスの指紋（未計算なら None）
+    fn snapshot_fp(&self, rel: &str) -> Option<Fingerprint> {
+        self.worker
+            .snapshot
+            .get(&key(rel))
+            .unwrap()
+            .fingerprint
+            .clone()
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.t0 + Duration::from_millis(ms)
+    }
+
+    /// 時刻 `ms` に知らせを 1 つ渡す
+    fn send(&mut self, raw: Raw, ms: u64) {
+        let now = self.at(ms);
+        assert!(self.worker.handle(Msg::Raw(raw), now));
+    }
+
+    /// 受け口に届いている知らせ（操作の結果など）を時刻 `ms` にすべて処理する
+    fn pump(&mut self, ms: u64) {
+        let now = self.at(ms);
+        while let Some(msg) = self
+            .worker
+            .backlog
+            .pop_front()
+            .or_else(|| self.worker.rx.try_recv().ok())
+        {
+            assert!(self.worker.handle(msg, now));
+        }
+    }
+
+    /// 時刻を `ms` に進める（その時刻までの処理をする）
+    fn tick(&mut self, ms: u64) {
+        let now = self.at(ms);
+        self.worker.tick(now);
+    }
+
+    /// これから書き換える（`WatchSession::begin` と同じ）
+    fn begin(&self, paths: &[&str]) -> Operation {
+        let keys: Vec<String> = paths.iter().map(|p| key(p)).collect();
+        let mut busy = lock(&self.worker.shared.busy);
+        for k in &keys {
+            *busy.entry(k.clone()).or_default() += 1;
+        }
+        Operation {
+            tx: Some(self.tx.clone()),
+            keys,
+            finished: false,
+            notify: None,
+        }
+    }
+
+    fn rescanning(&self) -> bool {
+        self.worker.shared.rescanning.load(Ordering::SeqCst)
+    }
+}
+
+// ───────────── 記録の解釈 ─────────────
+
+/// `FILE_NOTIFY_INFORMATION` の並びを解釈する（区切りを `/` に、不正な名前・未知の種類は飛ばす）
+#[test]
+fn parse_notify_reads_records() {
+    fn record(action: u32, name: &[u16], last: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let name_bytes: Vec<u8> = name.iter().flat_map(|u| u.to_ne_bytes()).collect();
+        let len = 12 + name_bytes.len();
+        let padded = len.div_ceil(4) * 4;
+        let next = if last { 0 } else { padded as u32 };
+        bytes.extend(next.to_ne_bytes());
+        bytes.extend(action.to_ne_bytes());
+        bytes.extend((name_bytes.len() as u32).to_ne_bytes());
+        bytes.extend(name_bytes);
+        bytes.resize(padded, 0);
+        bytes
+    }
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let mut bytes = record(4, &utf16(r"フォルダ\古い.md"), false);
+    bytes.extend(record(5, &utf16(r"フォルダ\新しい.md"), false));
+    bytes.extend(record(99, &utf16("unknown.md"), false));
+    bytes.extend(record(1, &[0xD800], false)); // 対になっていないサロゲート
+    bytes.extend(record(2, &utf16("消えた.md"), true));
+    assert_eq!(
+        parse_notify(&bytes),
+        vec![
+            RawChange {
+                action: Action::RenamedOld,
+                rel: "フォルダ/古い.md".into()
+            },
+            RawChange {
+                action: Action::RenamedNew,
+                rel: "フォルダ/新しい.md".into()
+            },
+            RawChange {
+                action: Action::Removed,
+                rel: "消えた.md".into()
+            },
+        ]
+    );
+    // 途中で切れていても止まる
+    assert_eq!(parse_notify(&bytes[..10]), vec![]);
+}
+
+/// 失敗が続いたときの待ち時間は倍にしていき、上限で止まる
+#[test]
+fn backoff_doubles_up_to_the_limit() {
+    let base = Duration::from_secs(1);
+    assert_eq!(backoff(base, 1), Duration::from_secs(1));
+    assert_eq!(backoff(base, 2), Duration::from_secs(2));
+    assert_eq!(backoff(base, 3), Duration::from_secs(4));
+    assert_eq!(backoff(base, 10), MAX_BACKOFF);
+    assert_eq!(backoff(base, u32::MAX), MAX_BACKOFF);
+}
+
+// ───────────── 処理役（時刻をテストが与える） ─────────────
+
+/// 通知は最初の記録から 200 ミリ秒まとめてから処理する（境界をテストの時刻で確かめる）
+#[test]
+fn notifications_are_batched_for_200ms() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    sb.write("a.md", "a");
+    sb.write("b.md", "b");
+    sb.write("c.md", "c");
+    d.send(change(Action::Added, "a.md"), 0);
+    d.send(change(Action::Modified, "a.md"), 50);
+    d.send(change(Action::Added, "b.md"), 150);
+    d.tick(199);
+    assert_eq!(d.recorder.count(), 0, "200 ミリ秒たつまで送らない");
+    d.tick(200);
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let changes = d.recorder.changes();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert!(has_created(
+        &changes,
+        "a.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+    assert!(has_created(
+        &changes,
+        "b.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+
+    // 次の記録からまた 200 ミリ秒
+    d.send(change(Action::Added, "c.md"), 300);
+    d.tick(499);
+    assert_eq!(d.recorder.count(), 1);
+    d.tick(500);
+    assert_eq!(d.recorder.count(), 2);
+    assert!(has_created(
+        &d.recorder.changes(),
+        "c.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+}
+
+/// あふれたら Vault 全体を走査し直し、指紋で照合した差分を送ってから finished を送る。エラーでも同じ
+#[test]
+fn overflow_rescans_and_reports_differences() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("b.md", "b");
+    sb.write("same.md", "same");
+    sb.write("dir/c.md", "c");
+    sb.write("dir/deep/d.md", "d");
+    let mut d = Driven::installed(&sb);
+
+    // 監視の記録を受け取らないまま、ディスクを変える
+    fs::remove_file(sb.path("a.md")).unwrap();
+    sb.write("b.md", "b を書き換えた");
+    sb.write("new.md", "new");
+    fs::remove_dir_all(sb.path("dir")).unwrap();
+    sb.write("e/f.md", "f");
+    d.send(Raw::Overflow, 0);
+    d.tick(199);
+    assert_eq!(d.recorder.count(), 0);
+    d.tick(200);
+
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        Event::Rescan(VaultRescanPayload::Started {
+            reason: RescanReason::Overflow,
+            ..
+        })
+    ));
+    let Event::Changed(changes) = &events[1] else {
+        panic!("差分が finished より前に届く: {events:?}");
+    };
+    let Event::Rescan(VaultRescanPayload::Finished { entries, .. }) = &events[2] else {
+        panic!("{events:?}");
+    };
+    let ext = ChangeOrigin::External;
+    assert!(changes.contains(&VaultChange::Removed {
+        path: vp("a.md"),
+        kind: EntryKind::Note,
+        origin: ext
+    }));
+    // フォルダごと消えたものは、フォルダ 1 件にまとめる
+    assert!(changes.contains(&VaultChange::Removed {
+        path: vp("dir"),
+        kind: EntryKind::Folder,
+        origin: ext
+    }));
+    assert!(!changes
+        .iter()
+        .any(|c| paths_of(c).iter().any(|p| p.starts_with("dir/"))));
+    assert!(changes.contains(&VaultChange::Modified {
+        path: vp("b.md"),
+        fingerprint: disk_fp(&sb, "b.md"),
+        origin: ext,
+        created: None,
+    }));
+    assert!(has_created(changes, "new.md", EntryKind::Note, ext));
+    // 親を先に送る
+    let e = changes.iter().position(|c| paths_of(c) == ["e"]).unwrap();
+    let f = changes
+        .iter()
+        .position(|c| paths_of(c) == ["e/f.md"])
+        .unwrap();
+    assert!(e < f);
+    // 変わっていないものは送らない
+    assert!(!changes.iter().any(|c| paths_of(c) == ["same.md"]));
+    assert_eq!(changes.len(), 6, "{changes:?}");
+    assert_eq!(Model::new(entries), actual(&d.vault));
+    assert!(!d.rescanning());
+
+    // 監視のエラーでも走査し直す（変わっていなければ差分は無い）
+    d.recorder.clear();
+    d.send(Raw::Error("壊れた".into()), 1000);
+    d.tick(1200);
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        Event::Rescan(VaultRescanPayload::Started {
+            reason: RescanReason::WatcherError { message },
+            ..
+        }) if message == "壊れた"
+    ));
+    assert!(matches!(
+        &events[1],
+        Event::Rescan(VaultRescanPayload::Finished { .. })
+    ));
+}
+
+/// 写しを受け取る前に届いた記録は、受け取った後に当てはめる（初回の走査中の通知）
+#[test]
+fn records_before_install_are_applied_after_the_scan() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::new(&sb);
+    let entries = d.vault.scan().unwrap().entries;
+    let snapshot = snapshot_of(&d.vault, &entries);
+    // 走査の後、写しを渡す前に変わった
+    sb.write("late.md", "late");
+    fs::remove_file(sb.path("a.md")).unwrap();
+    d.send(change(Action::Added, "late.md"), 0);
+    d.send(change(Action::Removed, "a.md"), 10);
+    d.tick(1000);
+    assert_eq!(d.recorder.count(), 0, "写しを受け取る前は送らない");
+
+    assert!(d.worker.handle(Msg::Install(snapshot), d.at(1100)));
+    d.tick(1100);
+    let changes = d.recorder.changes();
+    let ext = ChangeOrigin::External;
+    assert!(has_created(&changes, "late.md", EntryKind::Note, ext));
+    assert!(changes.contains(&VaultChange::Removed {
+        path: vp("a.md"),
+        kind: EntryKind::Note,
+        origin: ext
+    }));
+    assert_eq!(Model::replay(&entries, &d.recorder), actual(&d.vault));
+}
+
+/// 書き換え中のパスの記録は、書き換えが終わるまで保留し、記録した指紋と同じなら送らない
+#[test]
+fn records_for_paths_being_written_wait_for_the_operation() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "old");
+    let mut d = Driven::installed(&sb);
+
+    let op = d.begin(&["n.md"]);
+    sb.write("n.md", "自分が書いた");
+    d.send(change(Action::Modified, "n.md"), 0);
+    d.tick(200);
+    d.tick(400);
+    assert_eq!(d.recorder.count(), 0, "書き換え中は保留する");
+    op.saved(&vp("n.md"), &disk_fp(&sb, "n.md"));
+    d.pump(500);
+    d.tick(700);
+    assert_eq!(d.recorder.count(), 0, "記録した指紋と同じなら送らない");
+
+    // 失敗した（落とした）操作は保留を解くだけ。外部の変更は送る
+    let op = d.begin(&["n.md"]);
+    sb.write("n.md", "外部が書いた内容");
+    d.send(change(Action::Modified, "n.md"), 1000);
+    d.tick(1200);
+    assert_eq!(d.recorder.count(), 0);
+    drop(op);
+    d.pump(1300);
+    d.tick(1500);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Modified {
+            path: vp("n.md"),
+            fingerprint: disk_fp(&sb, "n.md"),
+            origin: ChangeOrigin::External,
+            created: None,
+        }]
+    );
+}
+
+// ───────────── 再走査・指紋・Vault の切り替え・除外の端のケース ─────────────
+
+/// 再走査中に記録が届いた既存のフォルダは、後当てで配下全体を照合し直す
+/// （あふれで子の追加・削除の記録を失い、親の記録だけが走査中に届いた場合）
+#[test]
+fn rescan_replays_the_whole_subtree_of_a_touched_folder() {
+    let sb = Sandbox::new();
+    sb.write("dir/old.md", "old");
+    sb.write("dir/gone.md", "gone");
+    let mut d = Driven::installed(&sb);
+    sb.write("dir/lost.md", "new"); // この追加の記録はあふれで失われた
+    fs::remove_file(sb.path("dir/gone.md")).unwrap(); // この削除の記録も失われた
+                                                      // 走査の途中で、親フォルダの記録だけが届く
+    let tx = d.tx.clone();
+    d.worker.scan_hook = Some(Box::new(move || {
+        let _ = tx.send(Msg::Raw(change(Action::Modified, "dir")));
+        false
+    }));
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+
+    assert!(d.worker.snapshot.contains_key("dir/lost.md"));
+    assert!(!d.worker.snapshot.contains_key("dir/gone.md"));
+    let events = d.recorder.events();
+    let Some(Event::Rescan(VaultRescanPayload::Finished { entries, .. })) = events.last() else {
+        panic!("{events:?}");
+    };
+    // 後当ての差分は finished より前に送り、finished の一覧は実際と一致する
+    let changes = d.recorder.changes();
+    let ext = ChangeOrigin::External;
+    assert!(has_created(&changes, "dir/lost.md", EntryKind::Note, ext));
+    assert!(changes.contains(&VaultChange::Removed {
+        path: vp("dir/gone.md"),
+        kind: EntryKind::Note,
+        origin: ext
+    }));
+    assert_eq!(Model::new(entries), actual(&d.vault));
+    assert!(!d.rescanning());
+}
+
+/// 更新日時と大きさが同じでも、指紋（SHA-256）が違えば外部の変更として送る
+/// （自分の保存の後と、開いた時点のノートの両方。再走査でも同じ）
+#[test]
+fn same_size_and_time_but_different_content_is_reported() {
+    /// 同じ大きさで書き換え、更新日時を元に戻す
+    fn sneaky_write(sb: &Sandbox, rel: &str, text: &str) {
+        let before = disk_fp(sb, rel);
+        let time = fs::metadata(sb.path(rel)).unwrap().modified().unwrap();
+        sb.write(rel, text);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(sb.path(rel))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+        let after = disk_fp(sb, rel);
+        assert_eq!(
+            (after.modified.clone(), after.size),
+            (before.modified, before.size)
+        );
+        assert_ne!(after.sha256, before.sha256);
+    }
+
+    let sb = Sandbox::new();
+    sb.write("own.md", "self");
+    sb.write("open.md", "aaaa");
+    let mut d = Driven::installed(&sb);
+    // 自分の保存として指紋を記録した後
+    d.worker
+        .record_fingerprint(&vp("own.md"), disk_fp(&sb, "own.md"), &mut Out::default());
+    sneaky_write(&sb, "own.md", "evil");
+    // 開いた時点からあるノート
+    sneaky_write(&sb, "open.md", "bbbb");
+    d.send(change(Action::Modified, "own.md"), 0);
+    d.send(change(Action::Modified, "open.md"), 0);
+    d.tick(200);
+    let changes = d.recorder.changes();
+    for rel in ["own.md", "open.md"] {
+        assert!(
+            changes.contains(&VaultChange::Modified {
+                path: vp(rel),
+                fingerprint: disk_fp(&sb, rel),
+                origin: ChangeOrigin::External,
+                created: None,
+            }),
+            "{rel}: {changes:?}"
+        );
+    }
+
+    // 再走査でも指紋で照合する
+    d.recorder.clear();
+    sneaky_write(&sb, "open.md", "cccc");
+    d.send(Raw::Overflow, 1000);
+    d.tick(1200);
+    assert!(d.recorder.changes().contains(&VaultChange::Modified {
+        path: vp("open.md"),
+        fingerprint: disk_fp(&sb, "open.md"),
+        origin: ChangeOrigin::External,
+        created: None,
+    }));
+}
+
+/// 切り替えの前に取り出した Vault の操作は、切り替えた後の監視に知らせない
+/// （同じ Recorder を共有していても、前の Vault の結果は届かない）
+#[test]
+fn operations_on_a_previous_vault_never_reach_the_new_watcher() {
+    let old = Sandbox::new();
+    let new = Sandbox::new();
+    let recorder = Recorder::default();
+    let watchers = Watchers::default();
+
+    let old_vault = old.vault();
+    let old_session =
+        WatchSession::start_detached(Arc::clone(&old_vault), Box::new(recorder.clone())).unwrap();
+    watchers.switch(Some(old_session), &old_vault.scan().unwrap().entries);
+    // コマンドが前の Vault を取り出し、操作を始めた（その後に切り替わる）
+    let early = watchers.begin(&old_vault, &[vp("early.md")]);
+    assert!(early.is_some());
+
+    let new_vault = new.vault();
+    let new_session =
+        WatchSession::start_detached(Arc::clone(&new_vault), Box::new(recorder.clone())).unwrap();
+    watchers.switch(Some(new_session), &new_vault.scan().unwrap().entries);
+
+    // 切り替えた後に始めようとした前の Vault の操作は、監視に知らせない
+    let late = watchers.begin(&old_vault, &[vp("n.md")]);
+    assert!(late.is_none());
+    create_note_watched(&old_vault, &vp("n.md"), late).unwrap();
+    // 切り替えの前に始めた操作の結果は、止めた前の監視にしか行かない
+    create_note_watched(&old_vault, &vp("early.md"), early).unwrap();
+    // 新しい Vault の操作は届く
+    let probe = watchers.begin(&new_vault, &[vp("probe.md")]);
+    assert!(probe.is_some());
+    create_note_watched(&new_vault, &vp("probe.md"), probe).unwrap();
+    assert!(wait_until(LONG, || recorder.count() == 1));
+    std::thread::sleep(BATCH * 2);
+    assert_eq!(
+        recorder.changes(),
+        vec![VaultChange::Created {
+            path: vp("probe.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+            created: None,
+            modified: None,
+        }]
+    );
+}
+
+/// 作成の直後（操作の結果を処理する前）に外部が書き換えたら、`modified`（external）を送る。
+/// アプリによる名前変更の後の外部の書き換えも同じ
+#[test]
+fn external_write_right_after_an_app_change_is_reported() {
+    let sb = Sandbox::new();
+    sb.write("m.md", "m");
+    let mut d = Driven::installed(&sb);
+
+    // create_note：作った時点の指紋を結果に持つ
+    let op = d.begin(&["n.md"]);
+    create_note_watched(&d.vault, &vp("n"), Some(op)).unwrap();
+    sb.write("n.md", "external content"); // 結果を処理する前に外部が書き換えた
+    d.send(change(Action::Modified, "n.md"), 0);
+    d.pump(10);
+    d.tick(200);
+    let changes = d.recorder.changes();
+    assert_eq!(
+        changes,
+        vec![
+            VaultChange::Created {
+                path: vp("n.md"),
+                kind: EntryKind::Note,
+                origin: ChangeOrigin::App,
+                created: None,
+                modified: None,
+            },
+            VaultChange::Modified {
+                path: vp("n.md"),
+                fingerprint: disk_fp(&sb, "n.md"),
+                origin: ChangeOrigin::External,
+                created: None,
+            }
+        ],
+        "{changes:?}"
+    );
+
+    // 書いた時点の指紋を渡さない作成も、取りこぼさない側に倒す
+    d.recorder.clear();
+    create_note_in(&d.vault, &vp("o.md")).unwrap();
+    sb.write("o.md", "external");
+    d.worker.finish(
+        vec![],
+        Applied::App(
+            vec![VaultChange::Created {
+                path: vp("o.md"),
+                kind: EntryKind::Note,
+                origin: ChangeOrigin::App,
+                created: None,
+                modified: None,
+            }],
+            vec![],
+        ),
+    );
+    d.send(change(Action::Modified, "o.md"), 1000);
+    d.tick(1200);
+    assert!(d
+        .recorder
+        .changes()
+        .iter()
+        .any(|c| matches!(c, VaultChange::Modified { path, .. } if path.0 == "o.md")));
+
+    // 名前変更：移す前の内容の基準を持っていき、外部の書き換えを見つける
+    d.recorder.clear();
+    let op = d.begin(&["m.md", "moved.md"]);
+    fs::rename(sb.path("m.md"), sb.path("moved.md")).unwrap();
+    sb.write("moved.md", "外部が書き換えた");
+    op.app_changes(
+        vec![VaultChange::Renamed {
+            from: vp("m.md"),
+            to: vp("moved.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+        }],
+        vec![],
+    );
+    d.send(change(Action::Modified, "moved.md"), 2000);
+    d.pump(2010);
+    d.tick(2200);
+    let changes = d.recorder.changes();
+    assert!(changes.contains(&VaultChange::Renamed {
+        from: vp("m.md"),
+        to: vp("moved.md"),
+        kind: EntryKind::Note,
+        origin: ChangeOrigin::App
+    }));
+    assert!(changes.contains(&VaultChange::Modified {
+        path: vp("moved.md"),
+        fingerprint: disk_fp(&sb, "moved.md"),
+        origin: ChangeOrigin::External,
+        created: None,
+    }));
+}
+
+/// 走査の途中に届いた削除・内容の変更は、finished より前に送る。finished の一覧は実際と一致する
+#[test]
+fn changes_during_the_rescan_are_sent_before_finished() {
+    let sb = Sandbox::new();
+    sb.write("gone.md", "gone");
+    sb.write("mod.md", "before");
+    let mut d = Driven::installed(&sb);
+    let tx = d.tx.clone();
+    let gone = sb.path("gone.md");
+    let modified = sb.path("mod.md");
+    // 走査が終わった直後（照合の前）に外部が変え、その記録が届く
+    d.worker.scan_hook = Some(Box::new(move || {
+        fs::remove_file(&gone).unwrap();
+        fs::write(&modified, "after the scan").unwrap();
+        let _ = tx.send(Msg::Raw(Raw::Changes(vec![
+            RawChange {
+                action: Action::Removed,
+                rel: "gone.md".into(),
+            },
+            RawChange {
+                action: Action::Modified,
+                rel: "mod.md".into(),
+            },
+        ])));
+        false
+    }));
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+
+    let events = d.recorder.events();
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, Event::Rescan(VaultRescanPayload::Finished { .. })))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    let before: Vec<VaultChange> = events[..finished]
+        .iter()
+        .filter_map(|e| match e {
+            Event::Changed(list) => Some(list.clone()),
+            Event::Rescan(_) => None,
+        })
+        .flatten()
+        .collect();
+    let ext = ChangeOrigin::External;
+    assert!(before.contains(&VaultChange::Removed {
+        path: vp("gone.md"),
+        kind: EntryKind::Note,
+        origin: ext
+    }));
+    assert!(before.contains(&VaultChange::Modified {
+        path: vp("mod.md"),
+        fingerprint: disk_fp(&sb, "mod.md"),
+        origin: ext,
+        created: None,
+    }));
+    let Event::Rescan(VaultRescanPayload::Finished { entries, .. }) = &events[finished] else {
+        unreachable!()
+    };
+    assert_eq!(Model::new(entries), actual(&d.vault));
+
+    // 受け口に残った記録を後で処理しても、何も増えない（同じ変更を二度送らない）
+    let count = d.recorder.count();
+    d.pump(300);
+    d.tick(500);
+    assert_eq!(d.recorder.count(), count, "{:?}", d.recorder.events());
+}
+
+/// 走査に失敗したら finished を送らず再走査中のまま、待ち時間の後に走査し直す
+#[test]
+fn failed_rescan_is_retried_without_finishing() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let failures = Arc::new(AtomicU32::new(2));
+    let left = Arc::clone(&failures);
+    d.worker.scan_hook = Some(Box::new(move || {
+        left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }));
+    sb.write("b.md", "b");
+    d.send(Raw::Overflow, 0);
+    d.tick(200); // 1 回目の失敗：1 秒待つ
+    assert_eq!(d.recorder.count(), 1, "started だけ");
+    assert!(d.rescanning());
+    d.tick(1199);
+    assert_eq!(d.recorder.finished(), 0);
+    d.tick(1200); // 2 回目の失敗：2 秒待つ
+    assert_eq!(d.recorder.finished(), 0);
+    assert!(d.rescanning());
+    // 待っている間に届いた記録で早く走査し直さない
+    d.send(change(Action::Added, "b.md"), 1500);
+    d.tick(1700);
+    assert_eq!(d.recorder.finished(), 0);
+    d.tick(3200); // 成功
+    assert_eq!(d.recorder.finished(), 1);
+    assert!(!d.rescanning());
+    assert!(has_created(
+        &d.recorder.changes(),
+        "b.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+    let started = d
+        .recorder
+        .events()
+        .iter()
+        .filter(|e| matches!(e, Event::Rescan(VaultRescanPayload::Started { .. })))
+        .count();
+    assert_eq!(started, 1, "やり直しで started を重ねない");
+}
+
+/// 書き換え中の操作で保留したものが片付くまで finished を送らない
+#[test]
+fn rescan_waits_for_pending_operations_before_finishing() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "old");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["n.md"]);
+    sb.write("n.md", "自分の保存");
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    assert!(d.rescanning());
+    assert_eq!(d.recorder.finished(), 0, "保存の結果を待つ");
+    d.tick(400);
+    assert_eq!(d.recorder.finished(), 0);
+    op.saved(&vp("n.md"), &disk_fp(&sb, "n.md"));
+    d.pump(450);
+    d.tick(650);
+    assert_eq!(d.recorder.finished(), 1);
+    assert!(!d.rescanning());
+    assert!(
+        d.recorder.changes().is_empty(),
+        "自分の保存は送らない: {:?}",
+        d.recorder.events()
+    );
+}
+
+/// アプリのコマンドが知らせた変更にも除外の規則を当てる（写しにも通知にも入れない）
+#[test]
+fn app_changes_follow_the_exclusion_rules() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    create_note_in(&d.vault, &vp(".hidden.md")).unwrap();
+    fs::create_dir_all(sb.path(".private")).unwrap();
+    create_note_in(&d.vault, &vp(".private/n.md")).unwrap();
+    let app = ChangeOrigin::App;
+    d.worker.finish(
+        vec![],
+        Applied::App(
+            vec![
+                VaultChange::Created {
+                    path: vp(".hidden.md"),
+                    kind: EntryKind::Note,
+                    origin: app,
+                    created: None,
+                    modified: None,
+                },
+                VaultChange::Created {
+                    path: vp(".private/n.md"),
+                    kind: EntryKind::Note,
+                    origin: app,
+                    created: None,
+                    modified: None,
+                },
+            ],
+            vec![],
+        ),
+    );
+    assert!(d.recorder.changes().is_empty(), "{:?}", d.recorder.events());
+    assert!(d.worker.snapshot.is_empty());
+
+    // 除外する名前との間の名前変更は、作成・削除として送る
+    fs::rename(sb.path(".hidden.md"), sb.path("shown.md")).unwrap();
+    d.worker.finish(
+        vec![],
+        Applied::App(
+            vec![VaultChange::Renamed {
+                from: vp(".hidden.md"),
+                to: vp("shown.md"),
+                kind: EntryKind::Note,
+                origin: app,
+            }],
+            vec![],
+        ),
+    );
+    assert!(d.worker.snapshot.contains_key("shown.md"));
+    fs::rename(sb.path("shown.md"), sb.path(".again.md")).unwrap();
+    d.worker.finish(
+        vec![],
+        Applied::App(
+            vec![VaultChange::Renamed {
+                from: vp("shown.md"),
+                to: vp(".again.md"),
+                kind: EntryKind::Note,
+                origin: app,
+            }],
+            vec![],
+        ),
+    );
+    assert_eq!(
+        d.recorder.changes(),
+        vec![
+            VaultChange::Created {
+                path: vp("shown.md"),
+                kind: EntryKind::Note,
+                origin: app,
+                created: None,
+                modified: None,
+            },
+            VaultChange::Removed {
+                path: vp("shown.md"),
+                kind: EntryKind::Note,
+                origin: app
+            }
+        ]
+    );
+    assert!(d.worker.snapshot.is_empty());
+}
+
+/// 処理役の側：読めないファイルは調べ直しの上限を超えても、ゆっくり調べ直し続ける
+#[cfg(windows)]
+#[test]
+fn unreadable_files_keep_being_rechecked() {
+    use std::io::{Seek, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sb = Sandbox::new();
+    sb.write("locked.md", "old");
+    let mut d = Driven::installed(&sb);
+    // 共有なしで開いて、指紋を求められないようにする。書き換えはこのハンドルから行う
+    let mut locked = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(sb.path("locked.md"))
+        .unwrap();
+    locked.seek(std::io::SeekFrom::Start(0)).unwrap();
+    locked.write_all(b"new content").unwrap();
+    d.send(change(Action::Modified, "locked.md"), 0);
+    let mut ms = 0;
+    for _ in 0..=MAX_RETRIES + 1 {
+        ms += 200;
+        d.tick(ms);
+    }
+    assert!(d.recorder.changes().is_empty());
+    assert!(d.worker.stale.contains_key("locked.md"));
+    drop(locked);
+    // ゆっくり調べ直す時刻（実時間から決まるので、その時刻まで進める）
+    let later = d.worker.stale_at.unwrap().duration_since(d.t0).as_millis() as u64;
+    d.tick(later);
+    d.tick(later + 200);
+    assert!(d.recorder.changes().contains(&VaultChange::Modified {
+        path: vp("locked.md"),
+        fingerprint: disk_fp(&sb, "locked.md"),
+        origin: ChangeOrigin::External,
+        created: None,
+    }));
+    assert!(d.worker.stale.is_empty());
+}
+
+// ───────────── Vault の番号（IPC 契約 1.1） ─────────────
+
+/// 監視が送るすべてのイベント（vault-changed・vault-rescan の started・finished）に Vault の番号が付く
+#[test]
+fn every_event_carries_the_vault_session() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    sb.write("b.md", "b");
+    d.send(change(Action::Added, "b.md"), 0);
+    d.tick(200);
+    sb.write("c.md", "c");
+    d.send(Raw::Overflow, 300);
+    d.tick(500);
+    // アプリのコマンドによる変更も
+    let op = d.begin(&["made.md"]);
+    create_note_watched(&d.vault, &vp("made"), Some(op)).unwrap();
+    d.pump(600);
+    let events = d.recorder.events();
+    assert!(matches!(events[0], Event::Changed(_)));
+    assert!(matches!(
+        events[1],
+        Event::Rescan(VaultRescanPayload::Started { .. })
+    ));
+    assert!(matches!(events[2], Event::Changed(_)));
+    assert!(matches!(
+        events[3],
+        Event::Rescan(VaultRescanPayload::Finished { .. })
+    ));
+    assert!(matches!(events[4], Event::Changed(_)));
+    assert_eq!(d.recorder.sessions(), vec![42; 5], "{events:?}");
+}
+
+/// open_vault と同じ順で開き直すと、新しい Vault の番号が振られた後（監視の切り替えの前）に前の監視が
+/// 送るイベントは前の番号のまま。切り替えた後は新しい番号のイベントだけが届き、戻り値の番号と一致する
+#[cfg(windows)]
+#[test]
+fn old_watcher_keeps_its_session_after_a_new_vault_is_opened() {
+    let first = Sandbox::new();
+    let second = Sandbox::new();
+    let recorder = Recorder::default();
+    let current = crate::vault::CurrentVault::default();
+    let watchers = Watchers::default();
+    let open = |sb: &Sandbox| {
+        crate::vault::open_and_scan_with(
+            sb.dir().to_str().unwrap(),
+            Some(Box::new(recorder.clone())),
+        )
+        .unwrap()
+    };
+
+    let result1 = crate::vault::install_watched(open(&first), &current, &watchers);
+    let s1 = result1.vault.session;
+    assert_eq!(current.get().unwrap().info().session, s1);
+    first.write("one.md", "1");
+    assert!(wait_until(LONG, || recorder.count() == 1));
+
+    // 2 つ目を開いた（番号を振り、監視を始めた）が、まだ切り替えていない：前の監視は前の番号で送る
+    let opened2 = open(&second);
+    first.write("two.md", "2");
+    assert!(wait_until(LONG, || has_created(
+        &recorder.changes(),
+        "two.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    )));
+    let result2 = crate::vault::install_watched(opened2, &current, &watchers);
+    let s2 = result2.vault.session;
+    assert!(s2 > s1);
+    assert_eq!(current.get().unwrap().info().session, s2);
+    assert_eq!(recorder.sessions(), vec![s1, s1]);
+
+    // 切り替えた後：前の Vault の変更は届かず、新しい Vault の変更は新しい番号で届く
+    first.write("three.md", "3");
+    second.write("four.md", "4");
+    assert!(wait_until(LONG, || has_created(
+        &recorder.changes(),
+        "four.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    )));
+    std::thread::sleep(BATCH * 3);
+    assert_eq!(recorder.sessions(), vec![s1, s1, s2]);
+    assert!(!has_created(
+        &recorder.changes(),
+        "three.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+
+    // 新しい Vault のアプリの変更も新しい番号
+    let vault2 = current.get().unwrap();
+    let op = watchers.begin(&vault2, &[vp("made.md")]);
+    create_note_watched(&vault2, &vp("made"), op).unwrap();
+    assert!(wait_until(LONG, || recorder.count() == 4));
+    assert_eq!(recorder.sessions(), vec![s1, s1, s2, s2]);
+}
+
+// ───────────── 実際の監視（Windows） ─────────────
+
+/// 監視つきで開く（`open_vault` と同じ順：監視を始めてから走査し、走査の結果を監視に渡す）
+#[cfg(windows)]
+fn open_watched(
+    sb: &Sandbox,
+    options: Options,
+) -> (Arc<Vault>, Watchers, Recorder, Vec<FileEntry>) {
+    let vault = sb.vault();
+    let recorder = Recorder::default();
+    let session =
+        WatchSession::start_with(Arc::clone(&vault), Box::new(recorder.clone()), options).unwrap();
+    let entries = vault.scan().unwrap().entries;
+    session.prepare(&entries);
+    let watchers = Watchers::default();
+    watchers.switch(Some(session), &entries);
+    (vault, watchers, recorder, entries)
+}
+
+/// 監視が落ち着くまで待つ：イベントが 1 秒届かず、かつ再走査中でない（再走査は違いが無ければ何も送らずに長く
+/// かかることがあるので、イベントが止まっただけでは終わったと言えない）
+#[cfg(windows)]
+fn settle_idle(watchers: &Watchers, recorder: &Recorder) {
+    let limit = Instant::now() + Duration::from_secs(120);
+    loop {
+        recorder.settle(Duration::from_millis(1000));
+        if !watchers.is_rescanning() {
+            return;
+        }
+        let left = limit.saturating_duration_since(Instant::now());
+        assert!(
+            wait_until(left, || !watchers.is_rescanning()),
+            "再走査が終わらない"
+        );
+    }
+}
+
+/// 外部の作成・変更・名前変更・移動・削除を、vault-changed（external）で送る
+#[cfg(windows)]
+#[test]
+fn reports_external_changes() {
+    let sb = Sandbox::new();
+    sb.write("keep.md", "keep");
+    sb.write("old.md", "old");
+    sb.write("folder/inner.md", "inner");
+    let (vault, _watchers, recorder, entries) = open_watched(&sb, Options::default());
+    let ext = ChangeOrigin::External;
+
+    sb.write("new.md", "new");
+    assert!(wait_until(LONG, || has_created(
+        &recorder.changes(),
+        "new.md",
+        EntryKind::Note,
+        ext
+    )));
+
+    sb.write("keep.md", "keep を書き換えた");
+    assert!(wait_until(LONG, || recorder.changes().iter().any(
+        |c| matches!(
+            c,
+            VaultChange::Modified { path, fingerprint, origin: ChangeOrigin::External, .. }
+                if path.0 == "keep.md" && *fingerprint == disk_fp(&sb, "keep.md")
+        )
+    )));
+
+    fs::rename(sb.path("old.md"), sb.path("renamed.md")).unwrap();
+    let renamed = VaultChange::Renamed {
+        from: vp("old.md"),
+        to: vp("renamed.md"),
+        kind: EntryKind::Note,
+        origin: ext,
+    };
+    assert!(wait_until(LONG, || recorder.changes().contains(&renamed)));
+
+    // 大文字・小文字だけの名前変更は綴りを変える
+    fs::rename(sb.path("renamed.md"), sb.path("Renamed.md")).unwrap();
+    assert!(wait_until(LONG, || recorder.changes().iter().any(
+        |c| matches!(
+            c,
+            VaultChange::Renamed { from, to, .. } if from.0 == "renamed.md" && to.0 == "Renamed.md"
+        )
+    )));
+
+    fs::rename(sb.path("folder"), sb.path("folder2")).unwrap();
+    let moved = VaultChange::Renamed {
+        from: vp("folder"),
+        to: vp("folder2"),
+        kind: EntryKind::Folder,
+        origin: ext,
+    };
+    assert!(wait_until(LONG, || recorder.changes().contains(&moved)));
+
+    // Vault の外から中身ごと移されたフォルダ（記録はフォルダの追加だけ）は、配下も送る
+    let outside = sb.base.join("outside/copied");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("one.md"), "1").unwrap();
+    fs::write(outside.join("sub/two.png"), "2").unwrap();
+    fs::rename(&outside, sb.path("copied")).unwrap();
+    assert!(wait_until(LONG, || {
+        let changes = recorder.changes();
+        has_created(&changes, "copied", EntryKind::Folder, ext)
+            && has_created(&changes, "copied/one.md", EntryKind::Note, ext)
+            && has_created(&changes, "copied/sub", EntryKind::Folder, ext)
+            && has_created(&changes, "copied/sub/two.png", EntryKind::File, ext)
+    }));
+
+    fs::remove_dir_all(sb.path("folder2")).unwrap();
+    let gone = VaultChange::Removed {
+        path: vp("folder2"),
+        kind: EntryKind::Folder,
+        origin: ext,
+    };
+    assert!(wait_until(LONG, || recorder.changes().contains(&gone)));
+
+    recorder.settle(Duration::from_millis(600));
+    let changes = recorder.changes();
+    assert!(changes.iter().all(|c| matches!(
+        c,
+        VaultChange::Created {
+            origin: ChangeOrigin::External,
+            ..
+        } | VaultChange::Modified {
+            origin: ChangeOrigin::External,
+            ..
+        } | VaultChange::Removed {
+            origin: ChangeOrigin::External,
+            ..
+        } | VaultChange::Renamed {
+            origin: ChangeOrigin::External,
+            ..
+        }
+    )));
+    // フォルダの削除は 1 件（配下は個別に送らない）
+    assert!(!changes.iter().any(|c| matches!(
+        c,
+        VaultChange::Removed { path, .. } if path.0.starts_with("folder2/")
+    )));
+    assert_eq!(Model::replay(&entries, &recorder), actual(&vault));
+}
+
+/// `.` で始まる名前（`.obsidian`・`.git`・一時ファイル・バックアップ）の変更は送らない
+#[cfg(windows)]
+#[test]
+fn excluded_names_are_not_reported() {
+    let sb = Sandbox::new();
+    let (vault, _watchers, recorder, entries) = open_watched(&sb, Options::default());
+    sb.write(".hidden.md", "x");
+    sb.write(".obsidian/app.json", "{}");
+    sb.write(".git/HEAD", "ref");
+    sb.write(".trash/x.md", "x");
+    sb.write("sub/.n.md.0123456789abcdef.tmp", "tmp");
+    sb.write("sub/.n.md.0123456789abcdef.bak", "bak");
+    fs::rename(
+        sb.path("sub/.n.md.0123456789abcdef.bak"),
+        sb.path(".trash/moved.bak"),
+    )
+    .unwrap();
+    sb.write("visible.md", "v");
+    assert!(wait_until(LONG, || has_created(
+        &recorder.changes(),
+        "visible.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    )));
+    recorder.settle(Duration::from_millis(600));
+    for change in recorder.changes() {
+        for path in paths_of(&change) {
+            assert!(!is_excluded_rel(&path), "{change:?}");
+        }
+    }
+    assert_eq!(Model::replay(&entries, &recorder), actual(&vault));
+}
+
+/// 自分の保存（save_note）は送らない。保存の後の外部の変更は送る。作成は app で 1 回だけ送る
+#[cfg(windows)]
+#[test]
+fn own_saves_are_not_reported() {
+    let sb = Sandbox::new();
+    sb.write("note.md", "v0");
+    let recorder = Recorder::default();
+    let opened = crate::vault::open_and_scan_with(
+        sb.dir().to_str().unwrap(),
+        Some(Box::new(recorder.clone())),
+    )
+    .unwrap();
+    let current = crate::vault::CurrentVault::default();
+    let watchers = Watchers::default();
+    let result = crate::vault::install_watched(opened, &current, &watchers);
+    let vault = current.get().unwrap();
+
+    let mut fp = read_note_in(&vault, &vp("note.md")).unwrap().fingerprint;
+    for i in 1..=5 {
+        let args = SaveNoteArgs {
+            path: vp("note.md"),
+            text: format!("v{i} {}", "x".repeat(i * 10)),
+            bom: false,
+            expected: Some(fp.clone()),
+        };
+        let op = watchers.begin(&vault, &[vp("note.md")]);
+        assert!(op.is_some());
+        match save_note_watched(&vault, &args, op, &crate::index::Indexes::default()).unwrap() {
+            SaveOutcome::Saved { fingerprint, .. } => fp = fingerprint,
+            other => panic!("{other:?}"),
+        }
+    }
+    // 新しいファイルとして保存（expected: null）も送らない
+    let args = SaveNoteArgs {
+        path: vp("別名.md"),
+        text: "copy".into(),
+        bom: true,
+        expected: None,
+    };
+    let op = watchers.begin(&vault, &[vp("別名.md")]);
+    assert!(matches!(
+        save_note_watched(&vault, &args, op, &crate::index::Indexes::default()).unwrap(),
+        SaveOutcome::Saved { .. }
+    ));
+    recorder.settle(Duration::from_millis(800));
+    assert_eq!(recorder.events().len(), 0, "{:?}", recorder.events());
+
+    // 外部の変更は送る
+    sb.write("note.md", "外部で書き換えた");
+    assert!(wait_until(LONG, || recorder.changes()
+        == vec![VaultChange::Modified {
+            path: vp("note.md"),
+            fingerprint: disk_fp(&sb, "note.md"),
+            origin: ChangeOrigin::External,
+            created: None,
+        }]));
+
+    // 作成は app で 1 回だけ（監視から external で重ねて送らない）
+    recorder.clear();
+    let op = watchers.begin(&vault, &[vp("made.md")]);
+    let made = create_note_watched(&vault, &vp("made"), op).unwrap();
+    assert_eq!(made.0, "made.md");
+    recorder.settle(Duration::from_millis(800));
+    assert_eq!(
+        recorder.changes(),
+        vec![VaultChange::Created {
+            path: vp("made.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+            created: None,
+            modified: None,
+        }]
+    );
+
+    // ファイル一覧は、保存で作ったノート（画面は save_note の戻り値で知る）を除いて一致する
+    let mut model = Model::new(&result.entries);
+    for event in recorder.events() {
+        model.apply(&event);
+    }
+    model
+        .0
+        .insert(vp("別名.md").key(), ("別名.md".into(), EntryKind::Note));
+    model
+        .0
+        .insert(vp("made.md").key(), ("made.md".into(), EntryKind::Note));
+    assert_eq!(model, actual(&vault));
+}
+
+/// 監視を止めたら（別の Vault を開いた・閉じた）、以降のイベントは届かない
+#[cfg(windows)]
+#[test]
+fn stopped_watcher_sends_nothing() {
+    let first = Sandbox::new();
+    let second = Sandbox::new();
+    let (_vault, watchers, recorder, _entries) = open_watched(&first, Options::default());
+    first.write("a.md", "a");
+    assert!(wait_until(LONG, || recorder.count() == 1));
+
+    // 別の Vault の監視に切り替える
+    let vault2 = second.vault();
+    let recorder2 = Recorder::default();
+    let session2 = WatchSession::start(Arc::clone(&vault2), Box::new(recorder2.clone())).unwrap();
+    watchers.switch(Some(session2), &vault2.scan().unwrap().entries);
+    first.write("b.md", "b");
+    second.write("c.md", "c");
+    assert!(wait_until(LONG, || has_created(
+        &recorder2.changes(),
+        "c.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    )));
+    std::thread::sleep(BATCH * 3);
+    assert_eq!(recorder.count(), 1, "前の Vault のイベントは届かない");
+
+    // 閉じる
+    watchers.switch(None, &[]);
+    assert!(watchers.begin(&vault2, &[vp("x.md")]).is_none());
+    second.write("d.md", "d");
+    std::thread::sleep(BATCH * 3);
+    assert_eq!(recorder2.changes().len(), 1);
+}
+
+/// 読み取りを始められない・出し直せないときは、開き直して走査し直し、その後の変更も届く
+#[cfg(windows)]
+#[test]
+fn reading_restarts_after_failures() {
+    let sb = Sandbox::new();
+    let failures = Arc::new(AtomicU32::new(3));
+    let options = Options {
+        restart_delay: Duration::from_millis(20),
+        fail_issues: Some(Arc::clone(&failures)),
+        ..Options::default()
+    };
+    // 最初の読み取りから 3 回続けて失敗する（監視を始められない状態から始まる）
+    let (vault, watchers, recorder, entries) = open_watched(&sb, options);
+    sb.write("during.md", "監視が止まっている間に作った");
+    let restarted = |recorder: &Recorder| {
+        recorder
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(e, Event::Rescan(VaultRescanPayload::Started {
+                    reason: RescanReason::WatcherError { message },
+                    ..
+                }) if message == "監視を再開した")
+            })
+            .count()
+    };
+    assert!(wait_until(LONG, || restarted(&recorder) >= 1
+        && !watchers.is_rescanning()
+        && Model::replay(&entries, &recorder) == actual(&vault)));
+
+    // 動いている途中で、読み取りを出し直せなくなる（「続けられない」と「再開した」は同じ集約に入りうるので、
+    // 理由の文言は問わず、エラーによる再走査が終わることを見る）
+    let errors = |recorder: &Recorder| {
+        recorder
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::Rescan(VaultRescanPayload::Started {
+                        reason: RescanReason::WatcherError { .. },
+                        ..
+                    })
+                )
+            })
+            .count()
+    };
+    let before = errors(&recorder);
+    failures.store(1, Ordering::SeqCst);
+    sb.write("trigger.md", "これの記録を受け取った後の出し直しが失敗する");
+    assert!(wait_until(LONG, || errors(&recorder) > before
+        && failures.load(Ordering::SeqCst) == 0
+        && !watchers.is_rescanning()));
+    // 開き直すまで（20 ミリ秒から）待ってから、監視が届くことを確かめる
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(wait_until(LONG, || !watchers.is_rescanning()));
+    sb.write("after.md", "再開した後に作った");
+    assert!(wait_until(LONG, || has_created(
+        &recorder.changes(),
+        "after.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    )));
+    recorder.settle(Duration::from_millis(600));
+    assert_eq!(Model::replay(&entries, &recorder), actual(&vault));
+}
+
+/// 完了条件：大量のファイルのコピーで通知があふれても、ファイル一覧が実際と一致する（統合テスト）。
+///
+/// 監視のバッファを小さくし、1 回読むごとに待たせて、あふれやすくする（あふれの処理そのものは、上の
+/// 処理役のテストで時刻を与えて確かめている）。コピーと同時に、開いた時点からあるファイルの書き換え・削除・
+/// フォルダの名前変更も行い、最後に一覧と内容（最後の `modified` の指紋）が実際と一致することだけを見る
+#[cfg(windows)]
+#[test]
+fn mass_copy_keeps_the_file_list_in_sync() {
+    let sb = Sandbox::new();
+    for i in 0..100 {
+        sb.write(&format!("base/n{i:03}.md"), &format!("base {i}"));
+    }
+    sb.write("tree/keep.md", "keep");
+    // コピー元（Vault の外）
+    let source = sb.base.join("outside/source");
+    for d in 0..10 {
+        fs::create_dir_all(source.join(format!("d{d}"))).unwrap();
+        for i in 0..150 {
+            fs::write(
+                source.join(format!("d{d}/copied-file-with-long-name-{i:04}.md")),
+                format!("{d}-{i}"),
+            )
+            .unwrap();
+        }
+    }
+    let options = Options {
+        buffer_bytes: 1024,
+        read_delay: Duration::from_millis(30),
+        ..Options::default()
+    };
+    let (vault, watchers, recorder, entries) = open_watched(&sb, options);
+
+    // 大量のコピー（エクスプローラーのコピーと同じく、1 つずつ作って書く）
+    for d in 0..10 {
+        let dest = sb.path(&format!("copied/d{d}"));
+        fs::create_dir_all(&dest).unwrap();
+        for item in fs::read_dir(source.join(format!("d{d}"))).unwrap() {
+            let item = item.unwrap();
+            fs::copy(item.path(), dest.join(item.file_name())).unwrap();
+        }
+        if d == 5 {
+            // コピーの途中で、開いた時点からあるファイルを書き換え・削除し、フォルダの名前を変える
+            for i in 0..50 {
+                sb.write(
+                    &format!("base/n{i:03}.md"),
+                    &format!("updated {i} {}", "z".repeat(i)),
+                );
+            }
+            for i in 50..80 {
+                fs::remove_file(sb.path(&format!("base/n{i:03}.md"))).unwrap();
+            }
+            fs::rename(sb.path("tree"), sb.path("tree-renamed")).unwrap();
+        }
+    }
+
+    let synced = wait_until(Duration::from_secs(120), || {
+        !watchers.is_rescanning() && Model::replay(&entries, &recorder) == actual(&vault)
+    });
+    // 一覧が一致した後にも、読み取りが遅れて受け取ったあふれで再走査が始まることがあり、再走査は違いが無ければ
+    // 何も送らずに 1 秒以上かかることがある（全ノートの指紋を求める）。イベントが止まったことだけでなく、
+    // 再走査中でないことも確かめてから数える（2026-11-26、不安定だった原因）
+    settle_idle(&watchers, &recorder);
+    assert!(synced, "ファイル一覧が実際と一致しない");
+    assert_eq!(Model::replay(&entries, &recorder), actual(&vault));
+    assert_eq!(actual(&vault).0.len(), 1 + 70 + 1 + 1 + 1 + 10 + 1500);
+
+    // 再走査があれば started と finished は対になる
+    let started = recorder
+        .events()
+        .iter()
+        .filter(|e| matches!(e, Event::Rescan(VaultRescanPayload::Started { .. })))
+        .count();
+    assert_eq!(started, recorder.finished());
+
+    // 書き換えたファイルには、最後の内容の指紋の modified（external）が届いている
+    for i in 0..50 {
+        let rel = format!("base/n{i:03}.md");
+        let last = recorder.changes().into_iter().rev().find_map(|c| match c {
+            VaultChange::Modified {
+                path, fingerprint, ..
+            } if path.0 == rel => Some(fingerprint),
+            _ => None,
+        });
+        assert_eq!(last, Some(disk_fp(&sb, &rel)), "{rel}");
+    }
+}
+
+// ───────────── 読めないフォルダと、親子の整合の端のケース ─────────────
+
+/// 走査の中の、`finished` より前に届いた変更
+fn changes_before_finished(events: &[Event]) -> Vec<VaultChange> {
+    let end = events
+        .iter()
+        .position(|e| matches!(e, Event::Rescan(VaultRescanPayload::Finished { .. })))
+        .unwrap_or(events.len());
+    events[..end]
+        .iter()
+        .filter_map(|e| match e {
+            Event::Changed(list) => Some(list.clone()),
+            Event::Rescan(_) => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// 再走査で中身を読めなかったフォルダの既存のノートを消したことにせず、読めるようになったら
+/// 新しい記録が無くても照合し直す。照合しきるまで finished を送らない
+#[cfg(windows)]
+#[test]
+fn unreadable_subfolder_recovers_without_a_new_notification() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    let sb = Sandbox::new();
+    sb.write("dir/keep.md", "keep");
+    let mut d = Driven::installed(&sb);
+    // フォルダを共有なしで開いて、中身を読めなくする
+    let held = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(sb.path("dir"))
+        .unwrap();
+    let scan = d.vault.scan().unwrap();
+    assert!(scan.unreadable.contains(&vp("dir")), "{scan:?}");
+    // 読めない間に中身が増えた（その記録はあふれで失われた）
+    let added = {
+        drop(held);
+        sb.write("dir/added.md", "added");
+        fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(sb.path("dir"))
+            .unwrap()
+    };
+    d.send(Raw::Overflow, 0);
+    let mut ms = 0;
+    for _ in 0..=MAX_RETRIES + 2 {
+        ms += 200;
+        d.tick(ms);
+    }
+    let events = d.recorder.events();
+    assert!(d.worker.snapshot.contains_key("dir/keep.md"));
+    assert!(
+        !d.recorder
+            .changes()
+            .iter()
+            .any(|c| matches!(c, VaultChange::Removed { .. })),
+        "読めないフォルダの中身を消したことにしない: {events:?}"
+    );
+    assert_eq!(
+        d.recorder.finished(),
+        0,
+        "照合しきるまで finished を送らない"
+    );
+    assert!(d.rescanning());
+
+    // 読めるようになった：新しい記録が無くても、ゆっくり調べ直す時刻に照合し直して終える
+    drop(added);
+    d.tick(60_000);
+    d.tick(60_200);
+    let events = d.recorder.events();
+    assert_eq!(d.recorder.finished(), 1, "{events:?}");
+    assert!(!d.rescanning());
+    assert!(has_created(
+        &changes_before_finished(&events),
+        "dir/added.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+    let Some(Event::Rescan(VaultRescanPayload::Finished { entries, .. })) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(Model::new(entries), actual(&d.vault));
+}
+
+/// 配下の走査：追加されたフォルダの中に読めないフォルダがあっても、読めるようになったら取り込む
+#[cfg(windows)]
+#[test]
+fn unreadable_folder_inside_an_added_folder_is_picked_up_later() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    sb.write("new/inner/n.md", "n");
+    let held = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(sb.path("new/inner"))
+        .unwrap();
+    d.send(change(Action::Added, "new"), 0);
+    d.tick(200);
+    assert!(d.worker.snapshot.contains_key("new/inner"));
+    assert!(!d.worker.snapshot.contains_key("new/inner/n.md"));
+    drop(held);
+    d.tick(400);
+    assert!(has_created(
+        &d.recorder.changes(),
+        "new/inner/n.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+    assert_eq!(Model::replay(&[], &d.recorder), actual(&d.vault));
+}
+
+/// 再走査の一覧から親が消えていても、配下に書き換え中の子があれば親を消さずに後で照合する。
+/// 子の保存の結果が届いた後も親は写しにあり、finished の一覧は実際と一致する（親子の整合）
+#[test]
+fn rescan_keeps_the_parent_of_a_busy_child() {
+    let sb = Sandbox::new();
+    sb.write("dir/n.md", "old");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["dir/n.md"]);
+    fs::remove_dir_all(sb.path("dir")).unwrap();
+    let dir = sb.path("dir");
+    let tx = d.tx.clone();
+    let vault = Arc::clone(&d.vault);
+    let mut pending = Some(op);
+    // 走査（親が無い一覧）の直後に、親が作り直され、子が保存され、子の記録だけが届く
+    d.worker.scan_hook = Some(Box::new(move || {
+        fs::create_dir_all(&dir).unwrap();
+        let outcome = save_note_watched(
+            &vault,
+            &SaveNoteArgs {
+                path: vp("dir/n.md"),
+                text: "saved".into(),
+                bom: false,
+                expected: None,
+            },
+            pending.take(),
+            &crate::index::Indexes::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+        tx.send(Msg::Raw(change(Action::Modified, "dir/n.md")))
+            .unwrap();
+        false
+    }));
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    d.pump(250);
+    d.tick(450);
+    d.tick(650);
+
+    assert!(d.worker.snapshot.contains_key("dir"));
+    assert!(d.worker.snapshot.contains_key("dir/n.md"));
+    let events = d.recorder.events();
+    let Some(Event::Rescan(VaultRescanPayload::Finished { entries, .. })) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(Model::new(entries), actual(&d.vault));
+    assert!(d.worker.orphans().is_empty());
+    // 画面の一覧（イベントを当てはめたもの）も親子がそろう
+    let initial = vec![
+        FileEntry {
+            path: vp("dir"),
+            kind: EntryKind::Folder,
+            created: None,
+            modified: None,
+        },
+        FileEntry {
+            path: vp("dir/n.md"),
+            kind: EntryKind::Note,
+            created: None,
+            modified: None,
+        },
+    ];
+    assert_eq!(Model::replay(&initial, &d.recorder), actual(&d.vault));
+}
+
+/// 写しへの追加：親が写しから欠けた状態で子の保存の結果が届いたら、親を戻して送る
+#[test]
+fn saved_child_restores_its_missing_parent() {
+    let sb = Sandbox::new();
+    sb.write("dir/n.md", "old");
+    let mut d = Driven::installed(&sb);
+    // 写しから親子を消した状態（親の削除を送った後に親が作り直された）
+    d.worker.remove_tree("dir");
+    d.worker.finish(
+        vec![],
+        Applied::Saved(vp("dir/n.md"), disk_fp(&sb, "dir/n.md")),
+    );
+    assert!(d.worker.snapshot.contains_key("dir"));
+    assert!(d.worker.snapshot.contains_key("dir/n.md"));
+    assert!(d.worker.orphans().is_empty());
+    assert!(has_created(
+        &d.recorder.changes(),
+        "dir",
+        EntryKind::Folder,
+        ChangeOrigin::External
+    ));
+}
+
+/// 再走査で内容を照合できない（読めない）ノートがある間は、調べ直しの上限を超えても finished を
+/// 送らず再走査中のまま。読めるようになったら `modified` を送ってから finished を送る
+#[cfg(windows)]
+#[test]
+fn rescan_does_not_finish_before_a_locked_note_is_compared() {
+    use std::io::{Seek, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sb = Sandbox::new();
+    sb.write("locked.md", "old");
+    let mut d = Driven::installed(&sb);
+    let mut held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(sb.path("locked.md"))
+        .unwrap();
+    held.seek(std::io::SeekFrom::Start(0)).unwrap();
+    held.write_all(b"external change").unwrap();
+    d.send(Raw::Overflow, 0);
+    let mut ms = 0;
+    for _ in 0..=MAX_RETRIES + 2 {
+        ms += 200;
+        d.tick(ms);
+    }
+    let premature = d.recorder.finished();
+    let active = d.rescanning();
+    drop(held);
+    assert_eq!(premature, 0, "{:?}", d.recorder.events());
+    assert!(active);
+
+    d.tick(60_000);
+    d.tick(60_200);
+    let events = d.recorder.events();
+    assert_eq!(d.recorder.finished(), 1, "{events:?}");
+    assert!(!d.rescanning());
+    assert!(
+        changes_before_finished(&events).contains(&VaultChange::Modified {
+            path: vp("locked.md"),
+            fingerprint: disk_fp(&sb, "locked.md"),
+            origin: ChangeOrigin::External,
+            created: None,
+        })
+    );
+}
+
+// ───────────── 未解決のフォルダが後で変わるときの端のケース ─────────────
+
+/// 読めないフォルダが調べ直しの上限を超えた後に、どう変わるか
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum AfterLimit {
+    Deleted,
+    Renamed,
+    ReplacedByFile,
+}
+
+/// 調べ直しの上限を超えた（再走査の未解決になった）フォルダが、その後に削除・名前変更・
+/// ファイルへの置き換えをされても、再走査は終わる。写しは実際と一致し、finished は 1 回だけ届き、
+/// 再走査中でなくなる
+#[cfg(windows)]
+fn unreadable_folder_then(change_kind: AfterLimit) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    let sb = Sandbox::new();
+    sb.write("dir/keep.md", "keep");
+    sb.write("dir/sub/deep.md", "deep");
+    let mut d = Driven::installed(&sb);
+    let held = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(sb.path("dir"))
+        .unwrap();
+    d.send(Raw::Overflow, 0);
+    let mut ms = 0;
+    for _ in 0..=MAX_RETRIES + 1 {
+        ms += 200;
+        d.tick(ms);
+    }
+    assert_eq!(d.recorder.finished(), 0);
+    assert!(d.rescanning());
+    assert!(d.worker.stale.contains_key(&Worker::tree_key("dir")));
+    drop(held);
+
+    match change_kind {
+        AfterLimit::Deleted => {
+            fs::remove_dir_all(sb.path("dir")).unwrap();
+            d.send(change(Action::Removed, "dir"), 10_000);
+        }
+        AfterLimit::Renamed => {
+            fs::rename(sb.path("dir"), sb.path("moved")).unwrap();
+            d.send(change(Action::RenamedOld, "dir"), 10_000);
+            d.send(change(Action::RenamedNew, "moved"), 10_000);
+        }
+        AfterLimit::ReplacedByFile => {
+            fs::remove_dir_all(sb.path("dir")).unwrap();
+            sb.write("dir", "now a file");
+            d.send(change(Action::Modified, "dir"), 10_000);
+        }
+    }
+    d.tick(10_200);
+    d.tick(60_000);
+    d.tick(60_200);
+    sb.write("later.md", "later");
+    d.send(change(Action::Added, "later.md"), 70_000);
+    d.tick(70_200);
+
+    let state = format!(
+        "{change_kind:?}: unresolved={:?} stale={:?} events={:?}",
+        d.worker.rescan.as_ref().map(|r| &r.unresolved),
+        d.worker.stale,
+        d.recorder.events()
+    );
+    assert!(d.worker.snapshot.contains_key("later.md"), "{state}");
+    assert_eq!(d.recorder.finished(), 1, "{state}");
+    assert!(!d.rescanning(), "{state}");
+    assert!(d.worker.stale.is_empty(), "{state}");
+    let snapshot: Vec<FileEntry> = d
+        .worker
+        .snapshot
+        .values()
+        .map(|e| FileEntry {
+            path: e.path.clone(),
+            kind: e.kind,
+            created: None,
+            modified: None,
+        })
+        .collect();
+    assert_eq!(Model::new(&snapshot), actual(&d.vault), "{state}");
+    // 画面の一覧（イベントを当てはめたもの）も実際と一致する
+    let initial = vec![
+        FileEntry {
+            path: vp("dir"),
+            kind: EntryKind::Folder,
+            created: None,
+            modified: None,
+        },
+        FileEntry {
+            path: vp("dir/keep.md"),
+            kind: EntryKind::Note,
+            created: None,
+            modified: None,
+        },
+        FileEntry {
+            path: vp("dir/sub"),
+            kind: EntryKind::Folder,
+            created: None,
+            modified: None,
+        },
+        FileEntry {
+            path: vp("dir/sub/deep.md"),
+            kind: EntryKind::Note,
+            created: None,
+            modified: None,
+        },
+    ];
+    assert_eq!(
+        Model::replay(&initial, &d.recorder),
+        actual(&d.vault),
+        "{state}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn unresolved_folder_that_is_deleted_lets_the_rescan_finish() {
+    unreadable_folder_then(AfterLimit::Deleted);
+}
+
+#[cfg(windows)]
+#[test]
+fn unresolved_folder_that_is_renamed_lets_the_rescan_finish() {
+    unreadable_folder_then(AfterLimit::Renamed);
+}
+
+#[cfg(windows)]
+#[test]
+fn unresolved_folder_replaced_by_a_file_lets_the_rescan_finish() {
+    unreadable_folder_then(AfterLimit::ReplacedByFile);
+}
+
+/// 確かめられないときは解決しない：未解決のフォルダが無くなっても、書き換え中で確かめられない
+/// 間は解決済みにせず finished を送らない。書き換えが終わって確かめられたら終える
+#[cfg(windows)]
+#[test]
+fn unresolved_folder_is_not_settled_while_it_cannot_be_checked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    let sb = Sandbox::new();
+    sb.write("dir/keep.md", "keep");
+    let mut d = Driven::installed(&sb);
+    let held = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(sb.path("dir"))
+        .unwrap();
+    d.send(Raw::Overflow, 0);
+    let mut ms = 0;
+    for _ in 0..=MAX_RETRIES + 1 {
+        ms += 200;
+        d.tick(ms);
+    }
+    drop(held);
+    // フォルダを書き換え中（アプリの操作）の間に消える
+    let op = d.begin(&["dir"]);
+    fs::remove_dir_all(sb.path("dir")).unwrap();
+    d.send(change(Action::Removed, "dir"), 10_000);
+    d.tick(10_200);
+    d.tick(60_000);
+    d.tick(60_200);
+    assert_eq!(d.recorder.finished(), 0, "{:?}", d.recorder.events());
+    assert!(d.rescanning());
+    drop(op);
+    d.pump(61_000);
+    d.tick(61_200);
+    d.tick(61_400);
+    assert_eq!(d.recorder.finished(), 1, "{:?}", d.recorder.events());
+    assert!(!d.rescanning());
+    assert!(!d.worker.snapshot.contains_key("dir"));
+    assert!(!d.worker.snapshot.contains_key("dir/keep.md"));
+}
+
+// ───────────── 読めない子を持つフォルダの移動 ─────────────
+
+/// 配下に読めない（上限を超えた）ノートがあるフォルダを移す・名前を変える
+#[cfg(windows)]
+fn move_with_locked_descendant(app: bool, case_only: bool) {
+    use std::io::{Seek, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+
+    let open_locked = |path: PathBuf| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(path)
+            .unwrap()
+    };
+    let sb = Sandbox::new();
+    sb.write("dir/sub/n.md", "old");
+    let mut d = Driven::installed(&sb);
+    let mut held = open_locked(sb.path("dir/sub/n.md"));
+    held.seek(std::io::SeekFrom::Start(0)).unwrap();
+    held.write_all(b"external change").unwrap();
+    d.send(Raw::Overflow, 0);
+    for i in 1..=MAX_RETRIES + 2 {
+        d.tick(u64::from(i) * 200);
+    }
+    assert_eq!(d.recorder.finished(), 0);
+    assert!(d.worker.stale.contains_key("dir/sub/n.md"));
+    // 名前変更を当てはめる間は、ゆっくりの調べ直しを先の時刻にしておく
+    d.worker.stale_at = Some(d.at(u64::from(MAX_RETRIES + 2) * 200) + STALE_INTERVAL);
+    let dest = if case_only { "DIR" } else { "moved" };
+    drop(held);
+    fs::rename(sb.path("dir"), sb.path(dest)).unwrap();
+    let held = open_locked(sb.path(&format!("{dest}/sub/n.md")));
+    if app {
+        assert!(d.worker.handle(
+            Msg::Finish {
+                keys: vec![],
+                applied: Applied::App(
+                    vec![VaultChange::Renamed {
+                        from: vp("dir"),
+                        to: vp(dest),
+                        kind: EntryKind::Folder,
+                        origin: ChangeOrigin::App,
+                    }],
+                    vec![],
+                ),
+            },
+            d.at(5800),
+        ));
+    } else {
+        d.send(change(Action::RenamedOld, "dir"), 5800);
+        d.send(change(Action::RenamedNew, dest), 5800);
+    }
+    d.tick(6000);
+    // 読めないものが残っていても、ほかの変更は処理する
+    sb.write("healthy.md", "healthy");
+    d.send(change(Action::Added, "healthy.md"), 6200);
+    d.tick(6400);
+    assert!(d.worker.snapshot.contains_key("healthy.md"));
+    assert_eq!(
+        d.recorder.finished(),
+        0,
+        "読めない子が残っている間は finished を送らない: {:?}",
+        d.recorder.events()
+    );
+    assert!(d.rescanning());
+
+    drop(held);
+    d.tick(60_000);
+    d.tick(60_200);
+    let events = d.recorder.events();
+    assert_eq!(d.recorder.finished(), 1, "{events:?}");
+    assert!(!d.rescanning());
+    let rel = format!("{dest}/sub/n.md");
+    assert!(
+        changes_before_finished(&events).contains(&VaultChange::Modified {
+            path: vp(&rel),
+            fingerprint: disk_fp(&sb, &rel),
+            origin: ChangeOrigin::External,
+            created: None,
+        }),
+        "{events:?}"
+    );
+    let snapshot: Vec<FileEntry> = d
+        .worker
+        .snapshot
+        .values()
+        .map(|e| FileEntry {
+            path: e.path.clone(),
+            kind: e.kind,
+            created: None,
+            modified: None,
+        })
+        .collect();
+    assert_eq!(Model::new(&snapshot), actual(&d.vault));
+}
+
+/// アプリによる大文字・小文字だけの名前変更（移動元と移動先のキーが同じ）の後も、読めない子の
+/// 未解決と調べ直しの回数を保ち、読めるまで finished を送らない。解除後の modified は finished より先に届く
+#[cfg(windows)]
+#[test]
+fn app_case_only_rename_keeps_an_unreadable_descendant_pending() {
+    move_with_locked_descendant(true, true);
+}
+
+/// 外部による大文字・小文字だけの名前変更でも同じ
+#[cfg(windows)]
+#[test]
+fn external_case_only_rename_keeps_an_unreadable_descendant_pending() {
+    move_with_locked_descendant(false, true);
+}
+
+/// 別の名前への移動（アプリ・外部）でも、読めない子の未解決は移動先に移る
+#[cfg(windows)]
+#[test]
+fn move_keeps_an_unreadable_descendant_pending() {
+    move_with_locked_descendant(true, false);
+    move_with_locked_descendant(false, false);
+}
+
+/// アプリのフォルダ移動の後に、移動先の配下を照合する：移動の直前の外部の作成・削除（移動元のパスで届いた
+/// 通知からは拾えない）を、`renamed`（app）の後に、移動先のパスで送る。内容の同じファイルは送らない。
+/// 照合で内容を読むのは、移動したノート 1 件につき 1 回（重さの目安。添付は更新日時と大きさで比べる）
+#[test]
+fn app_folder_move_reconciles_the_destination() {
+    let sb = Sandbox::new();
+    sb.write("work/a.md", "a");
+    sb.write("work/sub/b.md", "b");
+    sb.write("work/gone.md", "gone");
+    sb.write("work/pic.png", "picture");
+    let mut d = Driven::installed(&sb);
+    // 外部の作成・削除の通知が届いた（まだまとめている）ところで、アプリがフォルダを移動した
+    sb.write("work/ext.md", "ext");
+    sb.write("work/added/n.md", "n");
+    fs::remove_file(sb.path("work/gone.md")).unwrap();
+    d.send(change(Action::Added, "work/ext.md"), 0);
+    d.send(change(Action::Added, "work/added"), 0);
+    d.send(change(Action::Removed, "work/gone.md"), 0);
+    fs::rename(sb.path("work"), sb.path("done")).unwrap();
+    d.worker.fingerprint_reads = 0;
+    let renamed = VaultChange::Renamed {
+        from: vp("work"),
+        to: vp("done"),
+        kind: EntryKind::Folder,
+        origin: ChangeOrigin::App,
+    };
+    assert!(d.worker.handle(
+        Msg::Finish {
+            keys: vec![],
+            applied: Applied::App(vec![renamed.clone()], vec![]),
+        },
+        d.at(50),
+    ));
+    d.tick(200);
+    d.tick(400);
+    d.tick(600);
+    let changes = d.recorder.changes();
+    assert_eq!(changes.first(), Some(&renamed), "{changes:?}");
+    let mut rest: Vec<String> = changes[1..].iter().map(|c| format!("{c:?}")).collect();
+    rest.sort();
+    let external = |c: VaultChange| format!("{c:?}");
+    let mut expected = vec![
+        external(VaultChange::Removed {
+            path: vp("done/gone.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::External,
+        }),
+        external(VaultChange::Created {
+            path: vp("done/ext.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::External,
+            created: None,
+            modified: None,
+        }),
+        external(VaultChange::Created {
+            path: vp("done/added"),
+            kind: EntryKind::Folder,
+            origin: ChangeOrigin::External,
+            created: None,
+            modified: None,
+        }),
+        external(VaultChange::Created {
+            path: vp("done/added/n.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::External,
+            created: None,
+            modified: None,
+        }),
+    ];
+    expected.sort();
+    assert_eq!(rest, expected);
+    assert_eq!(
+        d.worker.fingerprint_reads, 2,
+        "移動したノート（a.md・sub/b.md）を 1 回ずつ読む"
+    );
+    // 写しは実際の一覧と同じ
+    let mut model = Model::new(&[]);
+    for entry in d.worker.snapshot.values() {
+        model
+            .0
+            .insert(entry.path.key(), (entry.path.0.clone(), entry.kind));
+    }
+    assert_eq!(model, Model::new(&d.vault.scan().unwrap().entries));
+    // もう一度照合しても何も送らない
+    d.recorder.clear();
+    d.tick(1000);
+    assert_eq!(d.recorder.count(), 0);
+}
+
+// ───────────── O2：初めの写しは内容を読まない ─────────────
+
+/// 同じ大きさで書き換え、更新日時を元に戻す（`same_size_and_time_but_different_content_is_reported` と同じ）。
+/// `text` が元と同じなら、内容も更新日時・大きさも変わらない（通知だけが起きる）
+fn rewrite_keeping_time(sb: &Sandbox, rel: &str, text: &str) {
+    let time = fs::metadata(sb.path(rel)).unwrap().modified().unwrap();
+    sb.write(rel, text);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(sb.path(rel))
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(time))
+        .unwrap();
+}
+
+/// 初めの写しはノートの内容を読まない：ほかのプロセスが共有なしで開いていて読めないノートでも、
+/// 更新日時と大きさだけで写しに入り、SHA-256 は未計算になる（O2 より前は読もうとして基準が空になった）
+#[cfg(windows)]
+#[test]
+fn initial_snapshot_does_not_read_note_contents() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sb = Sandbox::new();
+    sb.write("locked.md", "読めないノート");
+    sb.write("plain.md", "ふつうのノート");
+    sb.write("pic.png", "picture");
+    let vault = sb.vault();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(sb.path("locked.md"))
+        .unwrap();
+    // 内容を読もうとすれば失敗する状態
+    assert!(disk_fingerprint(&sb.path("locked.md")).is_err());
+
+    let snapshot = snapshot_of(&vault, &vault.scan().unwrap().entries);
+    drop(held);
+    for rel in ["locked.md", "plain.md", "pic.png"] {
+        let entry = snapshot.get(&key(rel)).unwrap();
+        let meta = fs::metadata(sb.path(rel)).unwrap();
+        assert_eq!(entry.meta, Some(meta_of(&meta)), "{rel}");
+        assert_eq!(entry.fingerprint, None, "{rel}：SHA-256 は未計算");
+    }
+
+    // `open_vault` と同じ手順（監視の開始・走査・写しの作成）でも、読めないノートで止まらずに開ける
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(sb.path("locked.md"))
+        .unwrap();
+    let recorder = Recorder::default();
+    let opened = crate::vault::open_and_scan_with(
+        sb.dir().to_str().unwrap(),
+        Some(Box::new(recorder.clone())),
+    )
+    .unwrap();
+    let watchers = Watchers::default();
+    let result =
+        crate::vault::install_watched(opened, &crate::vault::CurrentVault::default(), &watchers);
+    drop(held);
+    assert_eq!(result.entries.len(), 3);
+}
+
+/// 未計算のノートに通知が来たら、大きさ・更新日時が同じでも（内容が同じでも）`modified` を送る（安全側）。
+/// 一度求めた後は指紋で比べるので、変わっていなければ送らない
+#[test]
+fn uncomputed_note_is_reported_even_if_size_and_time_match() {
+    let sb = Sandbox::new();
+    sb.write("same.md", "same");
+    sb.write("sneaky.md", "aaaa");
+    sb.write("pic.png", "picture");
+    let mut d = Driven::unfilled(&sb);
+    assert_eq!(d.snapshot_fp("same.md"), None);
+
+    // 内容・大きさ・更新日時が変わらない通知と、大きさ・更新日時を保った書き換え
+    rewrite_keeping_time(&sb, "same.md", "same");
+    rewrite_keeping_time(&sb, "sneaky.md", "bbbb");
+    d.send(change(Action::Modified, "same.md"), 0);
+    d.send(change(Action::Modified, "sneaky.md"), 0);
+    d.send(change(Action::Modified, "pic.png"), 0);
+    d.worker.fingerprint_reads = 0;
+    d.tick(200);
+    let changes = d.recorder.changes();
+    for rel in ["same.md", "sneaky.md"] {
+        assert!(
+            changes.contains(&VaultChange::Modified {
+                path: vp(rel),
+                fingerprint: disk_fp(&sb, rel),
+                origin: ChangeOrigin::External,
+                created: None,
+            }),
+            "{rel}: {changes:?}"
+        );
+        assert_eq!(d.snapshot_fp(rel), Some(disk_fp(&sb, rel)), "{rel}");
+    }
+    // 添付は従来どおり更新日時・大きさで比べる（読まない・送らない）
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(d.worker.fingerprint_reads, 2);
+
+    // 求めた後は、変わっていなければ送らない
+    d.recorder.clear();
+    rewrite_keeping_time(&sb, "same.md", "same");
+    d.send(change(Action::Modified, "same.md"), 1000);
+    d.tick(1200);
+    assert_eq!(d.recorder.count(), 0, "{:?}", d.recorder.events());
+}
+
+/// 再走査（あふれ）でも、未計算のノートは指紋を求めて `modified` を送る。添付は送らない
+#[test]
+fn rescan_reports_uncomputed_notes() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("dir/b.md", "b");
+    sb.write("pic.png", "picture");
+    let mut d = Driven::unfilled(&sb);
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    let changes = d.recorder.changes();
+    let mut paths: Vec<String> = changes.iter().flat_map(paths_of).collect();
+    paths.sort();
+    assert_eq!(paths, ["a.md", "dir/b.md"], "{changes:?}");
+    assert_eq!(d.recorder.finished(), 1);
+    assert_eq!(d.snapshot_fp("a.md"), Some(disk_fp(&sb, "a.md")));
+}
+
+/// 索引の作成が読んだ指紋で、未計算の SHA-256 が埋まる。埋まった後は、変わっていないノートの通知を送らず、
+/// 大きさ・更新日時を保った書き換えは見つける（O2 より前と同じ照合）
+#[test]
+fn index_fill_sets_the_hash() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "aaaa");
+    sb.write("b.md", "b");
+    sb.write("pic.png", "picture");
+    let mut d = Driven::unfilled(&sb);
+    let read = d.note_fingerprints();
+    let mut with_file = read.clone();
+    // ノート以外の指紋は使わない（添付は更新日時・大きさで比べたまま）
+    with_file.push((vp("pic.png"), disk_fp(&sb, "pic.png")));
+    assert!(d.worker.handle(Msg::Fill(with_file), d.at(0)));
+    assert_eq!(d.snapshot_fp("a.md"), Some(disk_fp(&sb, "a.md")));
+    assert_eq!(d.snapshot_fp("b.md"), Some(disk_fp(&sb, "b.md")));
+    assert_eq!(d.snapshot_fp("pic.png"), None);
+
+    rewrite_keeping_time(&sb, "b.md", "b");
+    rewrite_keeping_time(&sb, "a.md", "zzzz");
+    d.send(change(Action::Modified, "b.md"), 0);
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Modified {
+            path: vp("a.md"),
+            fingerprint: disk_fp(&sb, "a.md"),
+            origin: ChangeOrigin::External,
+            created: None,
+        }]
+    );
+
+    // 求め済みの指紋は、後から届いた（古い）索引の指紋で上書きしない
+    let current = d.snapshot_fp("a.md");
+    assert!(d.worker.handle(Msg::Fill(read), d.at(300)));
+    assert_eq!(d.snapshot_fp("a.md"), current);
+}
+
+/// 索引が読む前に変わったかもしれないノートは埋めない（未計算のまま、通知で `modified` を送る）：
+/// 写しの更新日時・大きさと索引の指紋が違う／そのパスの通知がまとめている途中／書き換え中
+#[test]
+fn fill_is_skipped_when_the_note_may_have_changed() {
+    let sb = Sandbox::new();
+    sb.write("changed.md", "old");
+    sb.write("notified.md", "n");
+    sb.write("busy.md", "busy");
+    sb.write("dir/under.md", "u");
+    sb.write("ok.md", "ok");
+    let mut d = Driven::unfilled(&sb);
+
+    // 写しを作った後、索引が読む前に書き換えられた（大きさが変わる）
+    sb.write("changed.md", "書き換えた内容");
+    // 通知がまとめている途中（フォルダの通知は配下も含む）
+    d.send(change(Action::Modified, "notified.md"), 0);
+    d.send(change(Action::Modified, "dir"), 0);
+    // 書き換え中
+    let op = d.begin(&["busy.md"]);
+    let read = d.note_fingerprints();
+    assert!(d.worker.handle(Msg::Fill(read), d.at(10)));
+    for rel in ["changed.md", "notified.md", "busy.md", "dir/under.md"] {
+        assert_eq!(d.snapshot_fp(rel), None, "{rel}：未計算のまま");
+    }
+    assert_eq!(d.snapshot_fp("ok.md"), Some(disk_fp(&sb, "ok.md")));
+    drop(op);
+
+    // 変更の通知が来たら送る
+    d.send(change(Action::Modified, "changed.md"), 50);
+    d.pump(50);
+    d.tick(200);
+    let changes = d.recorder.changes();
+    for rel in ["changed.md", "notified.md"] {
+        assert!(
+            changes.contains(&VaultChange::Modified {
+                path: vp(rel),
+                fingerprint: disk_fp(&sb, rel),
+                origin: ChangeOrigin::External,
+                created: None,
+            }),
+            "{rel}: {changes:?}"
+        );
+    }
+}
+
+/// あふれ・監視のエラーが処理待ち（まとめている途中・受信済みでまだ処理していない）に
+/// ある間と、走査し直している間は、索引の指紋で埋めない。大きさ・更新日時を保ったまま本文が変わり、その個別の通知が
+/// あふれで失われても、再走査が `modified`（新しい指紋）を送る（タブが古い本文のまま残らない）
+#[test]
+fn fill_is_skipped_while_an_overflow_or_error_is_pending() {
+    #[derive(Debug, Clone, Copy)]
+    enum Where {
+        BatchOverflow,
+        BatchError,
+        QueuedOverflow,
+        QueuedError,
+        Rescanning,
+    }
+    for place in [
+        Where::BatchOverflow,
+        Where::BatchError,
+        Where::QueuedOverflow,
+        Where::QueuedError,
+        Where::Rescanning,
+    ] {
+        let sb = Sandbox::new();
+        sb.write("open.md", "old!");
+        sb.write("other.md", "o");
+        let mut d = Driven::unfilled(&sb);
+        // タブが開いた本文（古い指紋）
+        let opened = disk_fp(&sb, "open.md");
+        // 同じ大きさ・同じ更新日時で本文が変わり、その個別の通知はあふれで失われた
+        rewrite_keeping_time(&sb, "open.md", "new!");
+        match place {
+            Where::BatchOverflow => d.send(Raw::Overflow, 0),
+            Where::BatchError => d.send(Raw::Error("監視を再開した".into()), 0),
+            Where::QueuedOverflow => d.tx.send(Msg::Raw(Raw::Overflow)).unwrap(),
+            Where::QueuedError => {
+                d.tx.send(Msg::Raw(Raw::Error("監視のエラー".into())))
+                    .unwrap()
+            }
+            Where::Rescanning => {
+                d.worker.rescan = Some(Rescan {
+                    scanned: false,
+                    failures: 0,
+                    retry_at: None,
+                    unresolved: HashSet::new(),
+                });
+            }
+        }
+        // 索引の作成は新しい本文を読んだ
+        let read = d.note_fingerprints();
+        assert!(d.worker.handle(Msg::Fill(read), d.at(10)));
+        for rel in ["open.md", "other.md"] {
+            assert_eq!(d.snapshot_fp(rel), None, "{place:?} {rel}：未計算のまま");
+        }
+        if matches!(place, Where::Rescanning) {
+            // 走査し直す最中だった：テストでは改めてあふれを届けて再走査させる
+            d.worker.rescan = None;
+            d.send(Raw::Overflow, 20);
+        }
+        d.pump(20);
+        d.tick(400);
+        d.tick(800);
+        let changes = d.recorder.changes();
+        let new_fp = disk_fp(&sb, "open.md");
+        assert_ne!(new_fp, opened);
+        assert!(
+            changes.contains(&VaultChange::Modified {
+                path: vp("open.md"),
+                fingerprint: new_fp.clone(),
+                origin: ChangeOrigin::External,
+                created: None,
+            }),
+            "{place:?}: {changes:?}"
+        );
+        assert_eq!(
+            d.snapshot_fp("open.md"),
+            Some(new_fp),
+            "{place:?}：再走査が求めた指紋"
+        );
+    }
+}
+
+/// 読めずに調べ直しているノートは埋めない
+#[cfg(windows)]
+#[test]
+fn fill_is_skipped_while_the_note_is_being_retried() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sb = Sandbox::new();
+    sb.write("locked.md", "old");
+    let mut d = Driven::unfilled(&sb);
+    let read = d.note_fingerprints();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(sb.path("locked.md"))
+        .unwrap();
+    d.send(change(Action::Modified, "locked.md"), 0);
+    d.tick(200);
+    assert!(d.worker.retries.contains_key(&key("locked.md")));
+    assert!(d.worker.handle(Msg::Fill(read), d.at(210)));
+    assert_eq!(d.snapshot_fp("locked.md"), None);
+    drop(held);
+    d.tick(400);
+    assert!(d.recorder.changes().contains(&VaultChange::Modified {
+        path: vp("locked.md"),
+        fingerprint: disk_fp(&sb, "locked.md"),
+        origin: ChangeOrigin::External,
+        created: None,
+    }));
+}
+
+/// 別の Vault の索引の指紋は、今の監視に渡らない（`Watchers::fill` は Vault を確かめる）
+#[cfg(windows)]
+#[test]
+fn fill_for_another_vault_is_ignored() {
+    let old = Sandbox::new();
+    let new = Sandbox::new();
+    old.write("n.md", "same");
+    new.write("n.md", "same");
+    let old_vault = old.vault();
+    let (_vault, watchers, recorder, _) = open_watched(&new, Options::default());
+    let fp = read_note_in(&old_vault, &vp("n.md")).unwrap().fingerprint;
+    watchers.fill(&old_vault, vec![(vp("n.md"), fp)]);
+    // 新しい Vault の n.md は未計算のまま：内容の同じ通知でも modified が届く
+    rewrite_keeping_time(&new, "n.md", "same");
+    assert!(wait_until(LONG, || recorder.changes()
+        == vec![VaultChange::Modified {
+            path: vp("n.md"),
+            fingerprint: disk_fp(&new, "n.md"),
+            origin: ChangeOrigin::External,
+            created: None,
+        }]));
+}
+
+// ───────────── O2（追加）：開いた後に見つけたノートも内容を読まない ─────────────
+
+/// 外部で作られたノートは、監視が内容を読まずに写しに入れ（更新日時・大きさだけ）、`created` を送る。
+/// 内容を読めない（ほかのプロセスが共有なしで開いている）ノートでも `created` は届き、写しの SHA-256 は未計算の
+/// まま（索引も読めなかった）。その後の通知では、大きさ・更新日時が同じでも `modified` を送る（安全側）
+#[cfg(windows)]
+#[test]
+fn created_note_is_added_without_reading_its_contents() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sb = Sandbox::new();
+    sb.write("old.md", "old");
+    let mut d = Driven::installed(&sb);
+    sb.write("dir/new.md", "クラウドだけで届いたノート");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(sb.path("dir/new.md"))
+        .unwrap();
+    d.send(change(Action::Added, "dir"), 0);
+    d.send(change(Action::Added, "dir/new.md"), 0);
+    d.tick(200);
+    drop(held);
+    let ext = ChangeOrigin::External;
+    let changes = d.recorder.changes();
+    assert!(
+        has_created(&changes, "dir", EntryKind::Folder, ext),
+        "{changes:?}"
+    );
+    assert!(
+        has_created(&changes, "dir/new.md", EntryKind::Note, ext),
+        "{changes:?}"
+    );
+    let entry = d.worker.snapshot.get(&key("dir/new.md")).unwrap().clone();
+    assert_eq!(
+        entry.meta,
+        Some(meta_of(&fs::metadata(sb.path("dir/new.md")).unwrap()))
+    );
+    assert_eq!(entry.fingerprint, None, "監視は読まず、索引も読めなかった");
+
+    d.recorder.clear();
+    rewrite_keeping_time(&sb, "dir/new.md", "クラウドだけで届いたノート");
+    d.send(change(Action::Modified, "dir/new.md"), 1000);
+    d.tick(1200);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Modified {
+            path: vp("dir/new.md"),
+            fingerprint: disk_fp(&sb, "dir/new.md"),
+            origin: ext,
+            created: None,
+        }]
+    );
+}
+
+/// 外部で作られたノートの SHA-256 は、`created` を索引に当てはめるときに読んだ指紋で埋まる。
+/// 埋まった後は、内容の変わらない通知を送らず、大きさ・更新日時を保った書き換えは見つける
+#[test]
+fn created_note_is_filled_by_the_index_update() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    sb.write("new.md", "aaaa");
+    sb.write("pic.png", "picture");
+    d.send(change(Action::Added, "new.md"), 0);
+    d.send(change(Action::Added, "pic.png"), 0);
+    d.tick(200);
+    let ext = ChangeOrigin::External;
+    let changes = d.recorder.changes();
+    assert!(has_created(&changes, "new.md", EntryKind::Note, ext));
+    assert!(has_created(&changes, "pic.png", EntryKind::File, ext));
+    assert_eq!(d.snapshot_fp("new.md"), Some(disk_fp(&sb, "new.md")));
+    assert_eq!(
+        d.snapshot_fp("pic.png"),
+        None,
+        "添付は更新日時・大きさで比べる"
+    );
+
+    d.recorder.clear();
+    rewrite_keeping_time(&sb, "new.md", "aaaa");
+    d.send(change(Action::Modified, "new.md"), 1000);
+    d.tick(1200);
+    assert_eq!(d.recorder.count(), 0, "{:?}", d.recorder.events());
+    rewrite_keeping_time(&sb, "new.md", "bbbb");
+    d.send(change(Action::Modified, "new.md"), 2000);
+    d.tick(2200);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Modified {
+            path: vp("new.md"),
+            fingerprint: disk_fp(&sb, "new.md"),
+            origin: ext,
+            created: None,
+        }]
+    );
+}
+
+/// 索引の更新が届かない送り先（監視だけ）でも、作成は `created` で届き、写しは未計算のまま（安全側）
+#[test]
+fn created_note_without_index_stays_uncomputed() {
+    let sb = Sandbox::new();
+    let mut vault = Vault::open(sb.dir().to_str().unwrap()).unwrap();
+    vault.set_session_for_test(7);
+    let vault = Arc::new(vault);
+    let recorder = Recorder::default();
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = Worker::new(
+        Arc::clone(&vault),
+        Arc::new(recorder.clone()),
+        Arc::new(Shared::default()),
+        rx,
+    );
+    let t0 = Instant::now();
+    worker.handle(
+        Msg::Install(snapshot_of(&vault, &vault.scan().unwrap().entries)),
+        t0,
+    );
+    sb.write("new.md", "new");
+    worker.handle(Msg::Raw(change(Action::Added, "new.md")), t0);
+    worker.tick(t0 + Duration::from_millis(200));
+    assert!(has_created(
+        &recorder.changes(),
+        "new.md",
+        EntryKind::Note,
+        ChangeOrigin::External
+    ));
+    let entry = worker.snapshot.get(&key("new.md")).unwrap();
+    assert!(entry.meta.is_some());
+    assert_eq!(entry.fingerprint, None);
+}
+
+/// 再走査で増えたノートも、内容を読まずに写しに入れ、`created` を索引に当てはめるときの指紋で埋まる
+#[test]
+fn notes_added_by_a_rescan_are_filled_by_the_index_update() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    for i in 0..20 {
+        sb.write(&format!("many/n{i}.md"), &format!("note {i}"));
+    }
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    assert_eq!(d.recorder.finished(), 1);
+    let changes = d.recorder.changes();
+    for i in 0..20 {
+        let rel = format!("many/n{i}.md");
+        assert!(
+            has_created(&changes, &rel, EntryKind::Note, ChangeOrigin::External),
+            "{rel}"
+        );
+        assert_eq!(d.snapshot_fp(&rel), Some(disk_fp(&sb, &rel)), "{rel}");
+    }
+    // もう一度走査し直しても、何も送らない（すべて埋まっている）
+    d.recorder.clear();
+    d.send(Raw::Overflow, 1000);
+    d.tick(1200);
+    assert_eq!(d.recorder.changes(), vec![]);
+}
+
+// ───────────── 日時（TS1。設計書 12.5、IPC 契約 1.7） ─────────────
+
+fn set_created(sb: &Sandbox, rel: &str, secs: u64) {
+    use std::os::windows::fs::FileTimesExt;
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(sb.path(rel))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_created(at)).unwrap();
+}
+
+fn times_text(sb: &Sandbox, rel: &str) -> (Option<String>, Option<String>) {
+    use std::os::windows::fs::MetadataExt;
+    let meta = fs::metadata(sb.path(rel)).unwrap();
+    (
+        Some(meta.last_write_time().to_string()),
+        Some(meta.creation_time().to_string()),
+    )
+}
+
+/// 外部の作成（追加されたフォルダの中身を含む）の `created` に、ファイルの実際の日時が付く。フォルダは null
+#[test]
+fn external_created_carries_file_times() {
+    let sb = Sandbox::new();
+    sb.write("m.md", "m");
+    let mut d = Driven::installed(&sb);
+    sb.write("dir/n.md", "n");
+    sb.write("pic.png", "p");
+    d.send(change(Action::Added, "dir"), 0);
+    d.send(change(Action::Added, "pic.png"), 0);
+    d.tick(200);
+    let changes = d.recorder.timed_changes();
+    let times = |rel: &str| {
+        changes.iter().find_map(|c| match c {
+            VaultChange::Created {
+                path,
+                modified,
+                created,
+                ..
+            } if path.0 == rel => Some((modified.clone(), created.clone())),
+            _ => None,
+        })
+    };
+    assert_eq!(times("dir"), Some((None, None)), "{changes:?}");
+    assert_eq!(
+        times("dir/n.md"),
+        Some(times_text(&sb, "dir/n.md")),
+        "{changes:?}"
+    );
+    assert_eq!(
+        times("pic.png"),
+        Some(times_text(&sb, "pic.png")),
+        "{changes:?}"
+    );
+}
+
+/// アプリの作成（`create_note`）の `created` に実際の日時が付く
+#[test]
+fn app_created_note_carries_file_times() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["n.md"]);
+    create_note_watched(&d.vault, &vp("n"), Some(op)).unwrap();
+    d.pump(10);
+    d.tick(200);
+    let changes = d.recorder.timed_changes();
+    let (modified, created) = times_text(&sb, "n.md");
+    assert_eq!(
+        changes,
+        vec![VaultChange::Created {
+            path: vp("n.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+            modified,
+            created,
+        }]
+    );
+}
+
+/// 指紋が計算済みのファイルで、今の通知が来て作成日時だけが違えば、同じ指紋のまま `modified` で実際の作成日時を送る
+#[test]
+fn creation_time_only_change_is_sent_with_the_same_fingerprint() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    set_created(&sb, "a.md", 978_307_200);
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.timed_changes(),
+        vec![VaultChange::Modified {
+            path: vp("a.md"),
+            fingerprint: disk_fp(&sb, "a.md"),
+            origin: ChangeOrigin::External,
+            created: times_text(&sb, "a.md").1,
+        }]
+    );
+    // 同じ作成日時のままなら、もう送らない
+    d.send(change(Action::Modified, "a.md"), 1000);
+    d.tick(1200);
+    assert_eq!(d.recorder.timed_changes().len(), 1);
+}
+
+/// 外部のアプリが同じパスのファイルを別のファイルで置き換えたら、`modified` で実際の作成日時が届く
+#[test]
+fn replaced_file_reports_its_creation_time() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    set_created(&sb, "a.md", 978_307_200);
+    let mut d = Driven::installed(&sb);
+    sb.write("other.tmp.md", "replaced");
+    fs::rename(sb.path("other.tmp.md"), sb.path("a.md")).unwrap();
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.tick(200);
+    let changes = d.recorder.timed_changes();
+    assert!(
+        changes.contains(&VaultChange::Modified {
+            path: vp("a.md"),
+            fingerprint: disk_fp(&sb, "a.md"),
+            origin: ChangeOrigin::External,
+            created: times_text(&sb, "a.md").1,
+        }),
+        "{changes:?}"
+    );
+}
+
+/// 指紋が未計算のファイル（添付）は、作成日時だけが変わっても内容を読まない（TS1 の前より読み込みを増やさない）。
+/// 写しの作成日時は新しくなり、再走査の `finished` の一覧で画面に届く。再走査は写しにあった項目の日時も新しくする
+#[test]
+fn creation_time_of_an_unhashed_file_is_not_read_and_reaches_the_rescan() {
+    let sb = Sandbox::new();
+    sb.write("pic.png", "picture");
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    set_created(&sb, "pic.png", 978_307_200);
+    d.worker.fingerprint_reads = 0;
+    d.send(change(Action::Modified, "pic.png"), 0);
+    d.tick(200);
+    assert_eq!(d.worker.fingerprint_reads, 0);
+    assert!(d.recorder.timed_changes().is_empty());
+
+    set_created(&sb, "a.md", 1_009_843_200);
+    d.send(Raw::Overflow, 1000);
+    d.tick(1200);
+    let events = d.recorder.timed_events();
+    let entries = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Rescan(VaultRescanPayload::Finished { entries, .. }) => Some(entries.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("finished が無い: {events:?}"));
+    for rel in ["pic.png", "a.md"] {
+        let e = entries.iter().find(|e| e.path.0 == rel).unwrap();
+        assert_eq!(
+            (e.modified.clone(), e.created.clone()),
+            times_text(&sb, rel),
+            "{rel}"
+        );
+    }
+}

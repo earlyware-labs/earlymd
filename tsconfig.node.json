@@ -1,0 +1,24 @@
+{
+  // Node.js で動くファイル（ビルド設定と scripts/）の型検査。画面のコード（src/）は tsconfig.json で検査する
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "checkJs": true,
+    // scripts/ は Node.js が型を取り除いて直接実行するので、型だけの構文に限り、拡張子付きで import する
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["scripts/**/*.ts", "vite.config.ts", "svelte.config.js", "eslint.config.js"]
+}

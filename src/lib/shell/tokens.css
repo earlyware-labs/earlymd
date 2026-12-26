@@ -1,0 +1,25 @@
+/*
+ * 色以外のトークン（DS3。設計書 12.11.8）。値は font.family・shadow のトークンから写したもの。
+ * 色の変数は Shell.svelte（12.11.3）。文字の大きさ・余白・角丸・線の太さは、各部品の CSS に段の値（px）で直接書く
+ * （font.size・space・radius・border-width の段。段の名前はコメントに書く）。theme.test.ts がこのファイルの値とトークンを比べる。
+ * フォントは OS に入っているものだけを使う（同梱・外部の読み込みはしない。設計書 6.1）。
+ */
+:root {
+  /* font.family.sans（そのまま） */
+  --font-sans: "Segoe UI", "Yu Gothic UI", "游ゴシック", "Yu Gothic", system-ui, "Noto Sans JP", sans-serif;
+  /* font.family.mono に、Windows に入っている日本語の等幅（BIZ UDGothic・MS Gothic）を Consolas の次に足したもの
+     （Consolas には日本語の字が無く、無いと日本語だけ OS の既定の等幅でない字になる） */
+  --font-mono: Consolas, "BIZ UDGothic", "MS Gothic", "SFMono-Regular", Menlo, ui-monospace, monospace;
+  /* shadow.sm（メニュー・ドロップダウン）・shadow.md（ポップオーバー・トースト）・モーダル（ライトは shadow.md） */
+  --shadow-sm: 0 1px 3px rgb(27 42 74 / 0.1);
+  --shadow-md: 0 6px 20px rgb(27 42 74 / 0.16);
+  --shadow-modal: 0 6px 20px rgb(27 42 74 / 0.16);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* ダークでは影は効かないので、罫線と浮いた面（raised）で階層を出す。影はモーダルだけ（shadow.dark） */
+    --shadow-sm: none;
+    --shadow-md: none;
+    --shadow-modal: 0 6px 20px rgb(0 0 0 / 0.45);
+  }
+}

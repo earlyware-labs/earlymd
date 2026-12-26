@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-report-vault-window-request"
+description = "Enables the report_vault_window_request command without any pre-configured scope."
+commands.allow = ["report_vault_window_request"]
+
+[[permission]]
+identifier = "deny-report-vault-window-request"
+description = "Denies the report_vault_window_request command without any pre-configured scope."
+commands.deny = ["report_vault_window_request"]
