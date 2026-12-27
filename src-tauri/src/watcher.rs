@@ -46,6 +46,13 @@
 //! 返る [`Operation`] を持っている間、処理役はそのパス（とその配下）の記録を保留する。結果は、操作を始めた
 //! 監視にだけ届く。
 //!
+//! 処理役は、ディスクを読んだ**後**にも、読んだパスが書き換え中かを確かめる。読む前に確かめただけでは、確かめて
+//! から読むまでの間に始まって終わった操作（たとえば同じパスの名前変更）の結果を読み、外部の変更として送ってしまう。
+//! 読んだ後に書き換え中で、読んだ結果がパスの有無・綴り・種類の違い（アプリの名前変更・作成・削除が作りうる
+//! もの）なら、読んだ結果を使わずにそのパスの照合を後回しにし、操作が終わった後に照合し直す。ファイルが同じパスに
+//! そのままあり、内容だけを比べるときは、読んだ結果を使う（アプリの操作がファイルを移す前に読めた外部の
+//! 書き換えを、捨てずに送る）。
+//!
 //! - 保存（A2 の `save_note`）は、成功したら [`Operation::saved`] に `save_note` が返した指紋を渡す。
 //!   写しのそのパスの指紋をこれにするので、この指紋と一致する通知は無視される。直後に外部で書き換えられて
 //!   いれば一致しないので、`modified`（`external`）が届く。
@@ -257,6 +264,14 @@ impl Watchers {
             _ => false,
         }
     }
+
+    /// 今の監視の照合に差し込み口を付ける（テスト用。[`Gap`]）。監視していなければ何もしない
+    #[cfg(test)]
+    pub(crate) fn set_gap_hook(&self, hook: Option<GapHook>) {
+        if let Some(Current::Watched(session)) = lock(&self.0).as_ref() {
+            *lock(&session.shared.gap_hook) = hook;
+        }
+    }
 }
 
 /// 毒されたロックも中身を使う（監視の状態は壊れても次の走査で直る）
@@ -315,7 +330,29 @@ struct Shared {
     /// 書き換え中のパスのキー → 書き換え中の操作の数
     busy: Mutex<HashMap<String, usize>>,
     rescanning: AtomicBool,
+    /// 照合の読み取りの直前に呼ぶ差し込み口（テスト用。[`Gap`]）
+    #[cfg(test)]
+    gap_hook: Mutex<Option<GapHook>>,
 }
+
+/// 照合の中で、「書き換え中か」を確かめた後、ディスクを読む直前の場所。テストの差し込み口
+/// （[`Watchers::set_gap_hook`]）がここで呼ばれ、アプリの操作を始めて終えることで、読み取りとアプリの操作が
+/// 重なったときの照合を決まった形で確かめる。製品では何もしない
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gap {
+    /// [`Worker::reconcile`] がパスの状態を読む直前
+    Reconcile,
+    /// [`Worker::rename`] が旧名・新名の状態を読む直前
+    Rename,
+    /// [`Worker::check_modified`] が内容の指紋を読む直前
+    Fingerprint,
+    /// [`Worker::add_found`] が、写しに無い親フォルダの状態を読む直前
+    Parent,
+}
+
+/// 照合の差し込み口（テスト用）。場所とパスを受け取る。処理役のスレッドで呼ばれる
+#[cfg(test)]
+pub(crate) type GapHook = Box<dyn FnMut(Gap, &str) + Send>;
 
 impl WatchSession {
     /// 監視を始める。戻った時点で、これより後の変更は記録される（フォルダを開けなかったときは、
@@ -1210,6 +1247,14 @@ impl Worker {
     }
 
     /// 書き換え中のパス（またはその配下）か
+    ///
+    /// **ディスクを読んで、パスの有無・綴り・種類の違いを見つけたときは、読んだ後にもう一度これで確かめてから
+    /// 使う。** 書き換え中の印は、アプリの操作が
+    /// ファイルに触れる前に付き（[`WatchSession::begin`]）、処理役がその操作の終わり（`Msg::Finish`）を
+    /// 処理するまで外れない。処理役は照合の途中で終わりを処理しない（届いても積んでおくだけ）ので、読んだ後に
+    /// 印が無ければ、読み終えるまでにそのパスに触れたアプリの操作は無い（読んだ結果はアプリの操作を含まない）。
+    /// 読む前だけに確かめると、確かめてから読むまでの間に始まって終わったアプリの操作（名前変更など）を、
+    /// 外部の変更として送ってしまう
     fn busy(&self, rel: &str) -> bool {
         let busy = lock(&self.shared.busy);
         if busy.is_empty() {
@@ -1218,6 +1263,19 @@ impl Worker {
         let set: HashSet<String> = busy.keys().cloned().collect();
         covered(&key(rel), &set)
     }
+
+    /// 照合の差し込み口を呼ぶ（テスト用。[`Gap`]）
+    #[cfg(test)]
+    fn gap(&self, at: Gap, rel: &str) {
+        if let Some(hook) = lock(&self.shared.gap_hook).as_mut() {
+            hook(at, rel);
+        }
+    }
+
+    /// 製品では何もしない
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn gap(&self, _at: Gap, _rel: &str) {}
 
     fn real_path(&self, rel: &str) -> PathBuf {
         real_path(&self.vault, rel)
@@ -1494,6 +1552,7 @@ impl Worker {
             out.deferred.push(Op::Path(rel.to_string()));
             return;
         }
+        self.gap(Gap::Reconcile, rel);
         let found = match self.probe(rel) {
             Ok(found) => found,
             Err(err) => return self.retry(rel, &err, out),
@@ -1506,6 +1565,17 @@ impl Worker {
             .as_ref()
             .is_some_and(|f| f.entry.kind != EntryKind::Folder);
         let old = self.snapshot.get(&k).cloned();
+        // 読んでいる間にアプリの操作が始まった：読んだ有無・綴り・種類はその操作の途中・後のものでありうるので
+        // 使わず、後回しにする（操作が終わり、写しがその結果に合った後に照合し直す。[`Worker::busy`]）。
+        // 写しと同じ綴り・種類のままあるなら、内容の照合（`check_modified`）に進む
+        let same_entry = matches!((&old, &found), (Some(old), Some(f))
+            if old.kind == f.entry.kind && old.path.0 == f.entry.path.0);
+        if !same_entry
+            && (self.busy(rel) || found.as_ref().is_some_and(|f| self.busy(&f.entry.path.0)))
+        {
+            out.deferred.push(Op::Path(rel.to_string()));
+            return;
+        }
         if !found
             .as_ref()
             .is_some_and(|f| f.entry.kind == EntryKind::Folder)
@@ -1590,7 +1660,15 @@ impl Worker {
             if self.snapshot.contains_key(&key(&ancestor)) {
                 continue;
             }
-            if let Ok(Some(parent)) = self.probe(&ancestor) {
+            self.gap(Gap::Parent, &ancestor);
+            let parent = self.probe(&ancestor);
+            if self.busy(&ancestor) {
+                // 親を読んでいる間に、アプリがその親に触れる操作を始めた（親フォルダの作成など）：読んだ親を
+                // 外部の作成として送らず、この項目ごと後回しにする（操作の結果が写しに入った後に照合し直す）
+                out.deferred.push(Op::Path(found.entry.path.0.clone()));
+                return;
+            }
+            if let Ok(Some(parent)) = parent {
                 if parent.entry.kind == EntryKind::Folder {
                     // 親の配下を走査するので、この項目も入る
                     self.add_tree(parent, out);
@@ -1700,7 +1778,16 @@ impl Worker {
         {
             self.fingerprint_reads += 1;
         }
-        match disk_fingerprint(&self.real_path(&found.entry.path.0)) {
+        self.gap(Gap::Fingerprint, &found.entry.path.0);
+        let read = disk_fingerprint(&self.real_path(&found.entry.path.0));
+        // 読んでいる間にアプリの操作（名前変更・削除など）が始まり、ファイルが無い・読めない：アプリの操作の
+        // 結果でありうるので使わず、写しも変えずに後回しにする（[`Worker::busy`]）。読めた内容は使う：アプリが
+        // ファイルを移す前に読めた外部の書き換えを捨てると、移動の後の指紋が照合の基準になり、届かなくなる
+        if !matches!(read, Ok(Some(_))) && self.busy(&found.entry.path.0) {
+            out.deferred.push(Op::Path(found.entry.path.0.clone()));
+            return;
+        }
+        match read {
             Ok(Some(fp)) => {
                 self.settled(&k);
                 let same = entry.fingerprint.as_ref() == Some(&fp);
@@ -1743,6 +1830,7 @@ impl Worker {
             out.deferred.push(Op::Rename(a.to_string(), b.to_string()));
             return;
         }
+        self.gap(Gap::Rename, b);
         let (ka, kb) = (key(a), key(b));
         let old = self.snapshot.get(&ka).cloned();
         let found_b = match self.probe(b) {
@@ -1752,6 +1840,15 @@ impl Worker {
                 return self.reconcile(a, out);
             }
         };
+        let a_gone = ka == kb || matches!(self.probe(a), Ok(None));
+        // 読んでいる間にアプリの操作が始まった：読んだ状態を使わず、組のまま後回しにする（[`Worker::busy`]）
+        if self.busy(a)
+            || self.busy(b)
+            || found_b.as_ref().is_some_and(|f| self.busy(&f.entry.path.0))
+        {
+            out.deferred.push(Op::Rename(a.to_string(), b.to_string()));
+            return;
+        }
         if let (Some(old), Some(found)) = (&old, &found_b) {
             if old.path.0 == found.entry.path.0 {
                 // 写しはもうこの綴り（アプリの大文字・小文字だけの名前変更を当てはめた後に、保留していた
@@ -1759,7 +1856,6 @@ impl Worker {
                 return self.reconcile(b, out);
             }
         }
-        let a_gone = ka == kb || matches!(self.probe(a), Ok(None));
         if let (Some(old), Some(found)) = (old, found_b) {
             let target_free = ka == kb || !self.snapshot.contains_key(&found.entry.path.key());
             let parents_known = ancestors(&found.entry.path.0)
