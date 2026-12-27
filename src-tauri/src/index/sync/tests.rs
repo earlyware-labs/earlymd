@@ -881,7 +881,7 @@ mod linked {
     use crate::fs_ops::{create_note_watched, read_note_in, save_note_watched};
     use crate::ipc::commands::{RenameEntryArgs, SaveNoteArgs, SaveOutcome, TrashOutcome};
     use crate::vault::CurrentVault;
-    use crate::watcher::{Options, WatchSession, Watchers};
+    use crate::watcher::{Gap, Options, WatchSession, Watchers};
     use std::path::Path;
 
     /// 届いたイベント
@@ -1481,6 +1481,69 @@ mod linked {
         assert_eq!(linked.backlinks("target.md"), ["A.md"]);
         linked.consistent("元の名前に戻す");
         linked.events_matched_index("名前変更・移動");
+        let changes = linked.recorder.changes();
+        assert!(
+            changes.iter().all(|c| matches!(
+                c,
+                VaultChange::Renamed {
+                    origin: ChangeOrigin::App,
+                    ..
+                }
+            )),
+            "{changes:#?}"
+        );
+    }
+
+    /// 監視が前の名前変更の記録を照合している最中（「書き換え中か」を確かめてから、ディスクを読む前）に、
+    /// 同じパスを元の名前に戻しても、自分の名前変更を外部の削除として送らない。どのイベントが届いた時点でも
+    /// 索引とファイル一覧が一致し、届く変更は `renamed`（app）だけ
+    #[test]
+    fn rename_back_while_the_watcher_reconciles_the_same_path() {
+        let sb = Sandbox::new();
+        sb.write("a.md", "[[target]]");
+        sb.write("target.md", "#target");
+        let linked = Linked::open(sb);
+        // 1 回目の名前変更の記録を照合するとき、renamed.md を読む直前に、元の名前に戻す名前変更を
+        // コマンドと同じく別のスレッドで行い、終わるまで待つ
+        let (tx, rx) = mpsc::channel();
+        let (vault, watchers, indexes) = (
+            Arc::clone(&linked.vault),
+            Watchers::clone_handle(&linked.watchers),
+            linked.indexes.clone(),
+        );
+        let mut tx = Some(tx);
+        linked.watchers.set_gap_hook(Some(Box::new(move |gap, rel| {
+            if gap != Gap::Reconcile || rel != "renamed.md" {
+                return;
+            }
+            let Some(tx) = tx.take() else {
+                return;
+            };
+            let (vault, watchers, indexes) = (
+                Arc::clone(&vault),
+                Watchers::clone_handle(&watchers),
+                indexes.clone(),
+            );
+            let back = std::thread::spawn(move || {
+                let args = RenameEntryArgs {
+                    from: p("renamed.md"),
+                    to: p("target.md"),
+                    update_links: false,
+                    open_notes: Vec::new(),
+                };
+                rename_entry_linked(&vault, &args, &watchers, &indexes).map(|_| ())
+            });
+            let _ = tx.send(back.join().map_err(|_| "名前を戻すスレッドが止まった"));
+        })));
+        linked.rename("target.md", "renamed.md", false).unwrap();
+        let back = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("照合が renamed.md を読まなかった");
+        back.unwrap().unwrap();
+        linked.watchers.set_gap_hook(None);
+        linked.consistent("元の名前に戻す");
+        assert_eq!(linked.backlinks("target.md"), ["a.md"]);
+        linked.events_matched_index("照合の最中に名前を戻す");
         let changes = linked.recorder.changes();
         assert!(
             changes.iter().all(|c| matches!(

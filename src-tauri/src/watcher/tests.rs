@@ -334,6 +334,21 @@ fn change(action: Action, rel: &str) -> Raw {
 
 const LONG: Duration = Duration::from_secs(30);
 
+/// これから書き換える（`WatchSession::begin` と同じ。`shared` の印を付け、終わりを `tx` へ送る操作を返す）
+fn begin_op(shared: &Shared, tx: &Sender<Msg>, paths: &[&str]) -> Operation {
+    let keys: Vec<String> = paths.iter().map(|p| key(p)).collect();
+    let mut busy = lock(&shared.busy);
+    for k in &keys {
+        *busy.entry(k.clone()).or_default() += 1;
+    }
+    Operation {
+        tx: Some(tx.clone()),
+        keys,
+        finished: false,
+        notify: None,
+    }
+}
+
 // ───────────── 処理役をテストが動かす ─────────────
 
 /// テストが知らせと時刻を与えて動かす処理役
@@ -446,16 +461,52 @@ impl Driven {
 
     /// これから書き換える（`WatchSession::begin` と同じ）
     fn begin(&self, paths: &[&str]) -> Operation {
-        let keys: Vec<String> = paths.iter().map(|p| key(p)).collect();
-        let mut busy = lock(&self.worker.shared.busy);
-        for k in &keys {
-            *busy.entry(k.clone()).or_default() += 1;
-        }
-        Operation {
-            tx: Some(self.tx.clone()),
-            keys,
-            finished: false,
-            notify: None,
+        begin_op(&self.worker.shared, &self.tx, paths)
+    }
+
+    /// 照合の `at` の場所で、`rel` を読む直前に、一度だけ `action` を行う（処理役のスレッドで。[`Gap`]）。
+    /// 行ったかを返す
+    fn gap_once(
+        &self,
+        at: Gap,
+        rel: &str,
+        action: impl FnOnce() + Send + 'static,
+    ) -> Arc<AtomicBool> {
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        let want = key(rel);
+        let mut action = Some(action);
+        *lock(&self.worker.shared.gap_hook) = Some(Box::new(move |gap, path| {
+            if gap == at && key(path) == want {
+                if let Some(action) = action.take() {
+                    action();
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }));
+        fired
+    }
+
+    /// アプリの名前変更を、コマンドと同じ順（書き換え中の印を付け、ファイルを動かし、変更を知らせる）で行う手順。
+    /// 製品の名前変更（`rename_planned`）と同じく、移動した後のノートの指紋を照合の基準として渡す
+    fn app_rename(&self, sb: &Sandbox, from: &str, to: &str) -> impl FnOnce() + Send + 'static {
+        let shared = Arc::clone(&self.worker.shared);
+        let tx = self.tx.clone();
+        let (src, dst) = (sb.path(from), sb.path(to));
+        let (from, to) = (vp(from), vp(to));
+        move || {
+            let op = begin_op(&shared, &tx, &[&from.0, &to.0]);
+            fs::rename(src, &dst).unwrap();
+            let written = disk_fingerprint(&dst).unwrap().unwrap();
+            op.app_changes(
+                vec![VaultChange::Renamed {
+                    from,
+                    to: to.clone(),
+                    kind: EntryKind::Note,
+                    origin: ChangeOrigin::App,
+                }],
+                vec![(to, written)],
+            );
         }
     }
 
@@ -3086,4 +3137,435 @@ fn creation_time_of_an_unhashed_file_is_not_read_and_reaches_the_rescan() {
             "{rel}"
         );
     }
+}
+
+// ───────────── 照合の読み取りと、アプリの操作の重なり（WR1） ─────────────
+//
+// 照合は「書き換え中か」を確かめてからディスクを読む。その間にアプリの操作が始まる形を、差し込み口（`Gap`）で
+// 決まった形に起こす。差し込み口は処理役のスレッドで、確かめた後・読む直前に呼ばれる
+
+/// 照合が「書き換え中か」を確かめてから読むまでの間に、アプリが同じパスの名前変更を始めて終えても、
+/// 自分の名前変更を外部の削除として送らない。届くのは `renamed`（app）だけ
+#[test]
+fn app_rename_between_the_busy_check_and_the_read_is_not_reported_as_removed() {
+    let sb = Sandbox::new();
+    sb.write("renamed.md", "#target");
+    let mut d = Driven::installed(&sb);
+    // 前の操作の記録が、まとめている途中にある
+    d.send(change(Action::Modified, "renamed.md"), 0);
+    let fired = d.gap_once(
+        Gap::Reconcile,
+        "renamed.md",
+        d.app_rename(&sb, "renamed.md", "target.md"),
+    );
+    d.tick(200);
+    assert!(fired.load(Ordering::SeqCst));
+    // 名前変更の終わりと、その記録が届く
+    d.pump(210);
+    d.send(
+        Raw::Changes(vec![
+            RawChange {
+                action: Action::RenamedOld,
+                rel: "renamed.md".into(),
+            },
+            RawChange {
+                action: Action::RenamedNew,
+                rel: "target.md".into(),
+            },
+        ]),
+        220,
+    );
+    d.tick(400);
+    d.tick(600);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Renamed {
+            from: vp("renamed.md"),
+            to: vp("target.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+        }]
+    );
+    assert!(d.worker.snapshot.contains_key("target.md"));
+    assert!(!d.worker.snapshot.contains_key("renamed.md"));
+    assert!(d.worker.batch.is_empty());
+}
+
+/// 内容の指紋を読む直前に、アプリが同じノートの名前変更を始めて終えても、外部の削除として送らない。
+/// 届くのは `renamed`（app）で、外部の削除・作成は届かない
+///
+/// 名前変更の前に外部が書き換えていた内容は、製品の名前変更が移動後の指紋を照合の基準として渡すので、
+/// この試験の範囲では確かめない（競合によらない今の扱い）
+#[test]
+fn app_rename_before_the_fingerprint_read_is_not_reported_as_removed() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "前の内容");
+    let mut d = Driven::installed(&sb);
+    sb.write("n.md", "外部が書き換えた内容");
+    d.send(change(Action::Modified, "n.md"), 0);
+    let fired = d.gap_once(Gap::Fingerprint, "n.md", d.app_rename(&sb, "n.md", "m.md"));
+    d.tick(200);
+    assert!(fired.load(Ordering::SeqCst));
+    d.pump(210);
+    d.send(
+        Raw::Changes(vec![
+            RawChange {
+                action: Action::RenamedOld,
+                rel: "n.md".into(),
+            },
+            RawChange {
+                action: Action::RenamedNew,
+                rel: "m.md".into(),
+            },
+        ]),
+        220,
+    );
+    d.tick(400);
+    d.tick(600);
+    let changes = d.recorder.changes();
+    assert_eq!(
+        changes.first(),
+        Some(&VaultChange::Renamed {
+            from: vp("n.md"),
+            to: vp("m.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+        }),
+        "{changes:?}"
+    );
+    assert!(
+        !changes.iter().any(|c| matches!(
+            c,
+            VaultChange::Removed { .. }
+                | VaultChange::Created { .. }
+                | VaultChange::Renamed {
+                    origin: ChangeOrigin::External,
+                    ..
+                }
+        )),
+        "{changes:?}"
+    );
+    assert!(d.worker.snapshot.contains_key("m.md"));
+    assert!(!d.worker.snapshot.contains_key("n.md"));
+}
+
+/// 照合が読む直前に、アプリが同じノートに書き換え中の印だけを付け（名前変更の始まり）、照合の後に名前を
+/// 変えても、ファイルがまだ同じパスにあれば、読めた外部の書き換えを捨てずに `modified`（external）で送る。
+/// 移動の後の指紋が照合の基準になるので、ここで捨てると外部の書き換えが届かなくなる
+#[test]
+fn external_edit_read_while_an_app_rename_is_starting_is_reported() {
+    for at in [Gap::Reconcile, Gap::Fingerprint] {
+        let sb = Sandbox::new();
+        sb.write("n.md", "前の内容");
+        let mut d = Driven::installed(&sb);
+        sb.write("n.md", "外部が書き換えた内容");
+        let edited = disk_fp(&sb, "n.md");
+        d.send(change(Action::Modified, "n.md"), 0);
+        let op = start_rename_at(&d, at, "n.md", "m.md");
+        d.tick(200);
+        let op = lock(&op).take().expect("照合が読む直前に印を付ける");
+        finish_note_rename(&sb, op, "n.md", "m.md");
+        d.pump(210);
+        d.send(renamed_pair("n.md", "m.md"), 220);
+        d.tick(400);
+        d.tick(600);
+        assert_eq!(
+            d.recorder.changes(),
+            edited_then_renamed(edited, "n.md", "m.md"),
+            "{at:?}"
+        );
+        assert!(d.worker.batch.is_empty(), "{at:?}");
+    }
+}
+
+/// 内容の指紋がまだ無いノートを、外部が同じ大きさ・同じ更新日時のまま書き換えても、上と同じく送る
+/// （更新日時と大きさだけで「同じ」としない。O2）
+#[cfg(windows)]
+#[test]
+fn unhashed_note_edited_in_place_while_an_app_rename_is_starting_is_reported() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "前の内容");
+    let mut d = Driven::unfilled(&sb);
+    rewrite_keeping_time(&sb, "n.md", "後の内容");
+    let edited = disk_fp(&sb, "n.md");
+    d.send(change(Action::Modified, "n.md"), 0);
+    let op = start_rename_at(&d, Gap::Fingerprint, "n.md", "m.md");
+    d.tick(200);
+    let op = lock(&op).take().expect("照合が読む直前に印を付ける");
+    finish_note_rename(&sb, op, "n.md", "m.md");
+    d.pump(210);
+    d.send(renamed_pair("n.md", "m.md"), 220);
+    d.tick(400);
+    d.tick(600);
+    assert_eq!(
+        d.recorder.changes(),
+        edited_then_renamed(edited, "n.md", "m.md")
+    );
+}
+
+/// 照合の `at` の場所で `from` を読む直前に、アプリの名前変更 `from` → `to` の書き換え中の印だけを付ける
+/// 差し込み口を置く。印を付けた操作は、差し込み口が動いた後に、返す入れ物に入る
+fn start_rename_at(d: &Driven, at: Gap, from: &str, to: &str) -> Arc<Mutex<Option<Operation>>> {
+    let op = Arc::new(Mutex::new(None));
+    let started = Arc::clone(&op);
+    let (shared, tx) = (Arc::clone(&d.worker.shared), d.tx.clone());
+    let paths = [from.to_string(), to.to_string()];
+    d.gap_once(at, from, move || {
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        *lock(&started) = Some(begin_op(&shared, &tx, &paths));
+    });
+    op
+}
+
+/// 印を付けたノートの名前変更を、製品と同じ順（ファイルを動かし、移動の後の指紋とともに知らせる）で終える
+fn finish_note_rename(sb: &Sandbox, op: Operation, from: &str, to: &str) {
+    fs::rename(sb.path(from), sb.path(to)).unwrap();
+    op.app_changes(
+        vec![VaultChange::Renamed {
+            from: vp(from),
+            to: vp(to),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+        }],
+        vec![(vp(to), disk_fp(sb, to))],
+    );
+}
+
+/// 名前変更の記録（旧名と新名の組）
+fn renamed_pair(from: &str, to: &str) -> Raw {
+    Raw::Changes(vec![
+        RawChange {
+            action: Action::RenamedOld,
+            rel: from.into(),
+        },
+        RawChange {
+            action: Action::RenamedNew,
+            rel: to.into(),
+        },
+    ])
+}
+
+/// 移動元の外部の書き換え（指紋 `edited`）の後に、アプリの名前変更 `from` → `to` が届く、という変更の並び
+/// （日時を除く）
+fn edited_then_renamed(edited: Fingerprint, from: &str, to: &str) -> Vec<VaultChange> {
+    vec![
+        VaultChange::Modified {
+            path: vp(from),
+            fingerprint: edited,
+            origin: ChangeOrigin::External,
+            created: None,
+        },
+        VaultChange::Renamed {
+            from: vp(from),
+            to: vp(to),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+        },
+    ]
+}
+
+/// アプリの名前変更の最中に、外部で別のファイルが消えても、その削除は `removed`（external）で届く
+#[test]
+fn external_removal_of_another_file_during_an_app_rename_is_reported() {
+    let sb = Sandbox::new();
+    sb.write("renamed.md", "#target");
+    sb.write("other.md", "other");
+    let mut d = Driven::installed(&sb);
+    d.send(change(Action::Modified, "renamed.md"), 0);
+    let shared = Arc::clone(&d.worker.shared);
+    let tx = d.tx.clone();
+    let (src, dst, other) = (
+        sb.path("renamed.md"),
+        sb.path("target.md"),
+        sb.path("other.md"),
+    );
+    let fired = d.gap_once(Gap::Reconcile, "renamed.md", move || {
+        // アプリの名前変更の順（印を付け、ファイルを動かし、変更を知らせる）の途中、印を付けて動かした後、
+        // 知らせる前に、外部が別のファイルを消し、その記録が処理役に届く
+        let op = begin_op(&shared, &tx, &["renamed.md", "target.md"]);
+        fs::rename(src, &dst).unwrap();
+        let written = disk_fingerprint(&dst).unwrap().unwrap();
+        fs::remove_file(other).unwrap();
+        tx.send(Msg::Raw(change(Action::Removed, "other.md")))
+            .unwrap();
+        op.app_changes(
+            vec![VaultChange::Renamed {
+                from: vp("renamed.md"),
+                to: vp("target.md"),
+                kind: EntryKind::Note,
+                origin: ChangeOrigin::App,
+            }],
+            vec![(vp("target.md"), written)],
+        );
+    });
+    d.tick(200);
+    assert!(fired.load(Ordering::SeqCst));
+    d.pump(210);
+    d.send(
+        Raw::Changes(vec![
+            RawChange {
+                action: Action::RenamedOld,
+                rel: "renamed.md".into(),
+            },
+            RawChange {
+                action: Action::RenamedNew,
+                rel: "target.md".into(),
+            },
+        ]),
+        220,
+    );
+    d.tick(400);
+    d.tick(600);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![
+            VaultChange::Renamed {
+                from: vp("renamed.md"),
+                to: vp("target.md"),
+                kind: EntryKind::Note,
+                origin: ChangeOrigin::App,
+            },
+            VaultChange::Removed {
+                path: vp("other.md"),
+                kind: EntryKind::Note,
+                origin: ChangeOrigin::External,
+            },
+        ]
+    );
+    assert_eq!(Model::new(&snapshot_entries(&d)), actual(&d.vault));
+}
+
+/// 読んでいる間にアプリの操作が始まったので後回しにした照合は、操作が終わった後にもう一度行う。
+/// 外部の本当の削除は、そのときに `removed`（external）で届く（操作が何も変えずに終わった場合）
+#[test]
+fn deferred_reconcile_runs_again_and_reports_the_external_removal() {
+    let sb = Sandbox::new();
+    sb.write("x.md", "x");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("x.md")).unwrap();
+    d.send(change(Action::Removed, "x.md"), 0);
+    // 読む直前に、アプリが x.md の保存を始める（まだ終わらない）
+    let shared = Arc::clone(&d.worker.shared);
+    let tx = d.tx.clone();
+    let held: Arc<Mutex<Option<Operation>>> = Arc::default();
+    let slot = Arc::clone(&held);
+    let fired = d.gap_once(Gap::Reconcile, "x.md", move || {
+        *lock(&slot) = Some(begin_op(&shared, &tx, &["x.md"]));
+    });
+    d.tick(200);
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(d.recorder.changes().is_empty(), "書き換え中は送らない");
+    // 保存は失敗して何も変えずに終わる
+    drop(lock(&held).take());
+    d.pump(300);
+    d.tick(400);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Removed {
+            path: vp("x.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::External,
+        }]
+    );
+    assert!(!d.worker.snapshot.contains_key("x.md"));
+    assert!(d.worker.batch.is_empty());
+}
+
+/// 外部の名前変更の記録を照合している間にアプリの操作が新名で始まっても、外部の名前変更は取りこぼさない
+/// （後回しにして、操作が終わった後に `renamed`（external）を 1 回送る）
+#[test]
+fn external_rename_deferred_by_an_app_operation_is_reported_once() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    d.send(
+        Raw::Changes(vec![
+            RawChange {
+                action: Action::RenamedOld,
+                rel: "a.md".into(),
+            },
+            RawChange {
+                action: Action::RenamedNew,
+                rel: "b.md".into(),
+            },
+        ]),
+        0,
+    );
+    let shared = Arc::clone(&d.worker.shared);
+    let tx = d.tx.clone();
+    let held: Arc<Mutex<Option<Operation>>> = Arc::default();
+    let slot = Arc::clone(&held);
+    let fired = d.gap_once(Gap::Rename, "b.md", move || {
+        *lock(&slot) = Some(begin_op(&shared, &tx, &["b.md"]));
+    });
+    d.tick(200);
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(d.recorder.changes().is_empty(), "書き換え中は送らない");
+    drop(lock(&held).take());
+    d.pump(300);
+    d.tick(400);
+    d.tick(600);
+    let changes = d.recorder.changes();
+    assert_eq!(
+        changes,
+        vec![VaultChange::Renamed {
+            from: vp("a.md"),
+            to: vp("b.md"),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::External,
+        }]
+    );
+}
+
+/// 写しの一覧（項目の比較用）
+fn snapshot_entries(d: &Driven) -> Vec<FileEntry> {
+    d.worker.snapshot.values().map(listed).collect()
+}
+
+/// 写しに無い親フォルダを読む直前に、外部がそのフォルダを消し、アプリが同じ名前のフォルダを作っても、
+/// アプリが作ったフォルダを外部の作成として送らない。届くのは `created`（app）だけ
+#[test]
+fn app_folder_created_while_the_parent_is_read_is_not_reported_as_external() {
+    let sb = Sandbox::new();
+    sb.write("keep.md", "k");
+    let mut d = Driven::installed(&sb);
+    // 外部がフォルダ P とその中のノートを作り、子の記録だけが先に届く
+    sb.write("P/x.md", "x");
+    d.send(change(Action::Added, "P/x.md"), 0);
+    let shared = Arc::clone(&d.worker.shared);
+    let tx = d.tx.clone();
+    let dir = sb.path("P");
+    let fired = d.gap_once(Gap::Parent, "P", move || {
+        fs::remove_dir_all(&dir).unwrap();
+        let op = begin_op(&shared, &tx, &["P"]);
+        fs::create_dir(&dir).unwrap();
+        op.app_changes(
+            vec![VaultChange::Created {
+                path: vp("P"),
+                kind: EntryKind::Folder,
+                origin: ChangeOrigin::App,
+                modified: None,
+                created: None,
+            }],
+            vec![],
+        );
+    });
+    d.tick(200);
+    assert!(fired.load(Ordering::SeqCst));
+    d.pump(210);
+    d.tick(400);
+    d.tick(600);
+    assert_eq!(
+        d.recorder.changes(),
+        vec![VaultChange::Created {
+            path: vp("P"),
+            kind: EntryKind::Folder,
+            origin: ChangeOrigin::App,
+            modified: None,
+            created: None,
+        }]
+    );
+    assert_eq!(Model::new(&snapshot_entries(&d)), actual(&d.vault));
+    assert!(d.worker.batch.is_empty());
 }
