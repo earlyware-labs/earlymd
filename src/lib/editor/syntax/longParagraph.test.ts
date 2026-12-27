@@ -6,8 +6,8 @@
 // - 入力のたびに段落全体を解析し直さない（解析した字数と時間）
 // - 編集の後の木（使い回しを含む）が、最初から解析し直した木と同じ
 import { markdown } from "@codemirror/lang-markdown";
-import { ensureSyntaxTree } from "@codemirror/language";
-import { EditorState } from "@codemirror/state";
+import { ensureSyntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+import { EditorState, Transaction } from "@codemirror/state";
 import type { Extension } from "@codemirror/state";
 import { GFM, MarkdownParser } from "@lezer/markdown";
 import { afterAll, describe, expect, it } from "vitest";
@@ -308,26 +308,27 @@ function hugeParagraph(mb: number): string {
  * f の間だけ、CodeMirror の解析の時間の割り当て（本文を変えた state を作るときの 20 ms。Date.now() で測る）を決まった形にする。
  * 割り当てが切れると、CodeMirror は途中の木で返し、残りを後で解析する。切れるかどうかを実時間で決めると、
  * 機械の負荷で通る道が変わり、時間が大きく揺れる（TF3）。
+ * 解析は、1 回目の読み出しで締め切りを決め、advance を 1 回進めるごとに「時間切れか」を確かめる（2 回目からの読み出し）。
+ * f には固定した時刻を渡す。f は取引の時刻（Transaction.time）にそれを使い、解析のほかに時計を読ませないこと。
  * - cut = null：時計を止める。割り当てが切れず、update の中で解析を終える
- * - cut = k：k 回目の確かめまでは時間内、その次から時間切れにする
+ * - cut = k：k 回目の確かめで初めて時間切れを返す（advance を k 回進めた後で途中の木にする）
  * clockReads は Date.now() を読んだ回数、expired は時間切れを返したか
  */
-function withParseBudget<T>(cut: number | null, f: () => T): { value: T; clockReads: number; expired: boolean } {
+function withParseBudget<T>(cut: number | null, f: (now: number) => T): { value: T; clockReads: number; expired: boolean } {
   const real = Date.now;
   const start = real();
   let clockReads = 0;
   let expired = false;
   Date.now = () => {
     clockReads++;
-    // 1 回目は締め切りを決める読み出し。2 回目からが「時間切れか」の確かめ
-    if (cut !== null && clockReads > cut + 1) {
+    if (cut !== null && clockReads > cut) {
       expired = true;
       return start + 3_600_000;
     }
     return start;
   };
   try {
-    const value = f();
+    const value = f(start);
     return { value, clockReads, expired };
   } finally {
     Date.now = real;
@@ -357,39 +358,45 @@ describe("大きな 1 段落（Q2 の G3 のノート）の開く・入力", () 
       ["真ん中", Math.floor(text.length / 2)],
       ["先頭の近く", 200],
     ] as const) {
-      const edit = () => state.update({ changes: { from: at, insert: "x" } }).state;
+      const edit = (now: number) => state.update({ changes: { from: at, insert: "x" }, annotations: Transaction.time.of(now) }).state;
       // 1. 割り当てが切れない道：入力 1 回の後の解析を、update の中で全体の木まで終える
       t = performance.now();
       const whole = withParseBudget(null, edit);
+      const wholeDone = syntaxTreeAvailable(whole.value);
       const tree = ensureSyntaxTree(whole.value, whole.value.doc.length, 60_000);
       const ms = performance.now() - t;
       const r = takeInline();
       log.push(`${name}に 1 文字（割り当てが切れない。全体の木まで）：${Math.round(ms)} ms（読んだ字数 ${r.chars.toLocaleString()}）`);
-      // 割り当てを Date.now() で測っていること（測り方が変わると、この試験の道が決まらなくなる）
+      // 割り当てを Date.now() で測り、update の中で全体の木まで解析したこと（測り方が変わると、この試験の道が決まらなくなる）
       expect(whole.clockReads).toBeGreaterThan(0);
+      expect(wholeDone).toBe(true);
       expect(tree).not.toBeNull();
       // 入力 1 回で読むのは区切った段落の数個分（PF4 の前は段落全体の 280 万字）
       expect(r.chars).toBeLessThan(LONG_PARAGRAPH_LIMIT * 5);
       // 時間は機械の負荷で変わるので、上限はゆるく取る（ふだんは 10〜20 ms。PF4 の前は 6〜15 秒）
       expect(ms).toBeLessThan(1500);
       // 2. 割り当てが切れる道（重いとき）：update は途中の木で返り、残りは後で解析する。
-      //    cut は時間切れになる位置。5 は、重いときの道と同じ字数を読む位置（真ん中で 31,647 字）
+      //    cut は初めて時間切れを返す確かめの番号。5 は、重いときの道と同じ字数を読む位置（真ん中で 31,647 字）
       for (const cut of [1, 5]) {
         t = performance.now();
         const part = withParseBudget(cut, edit);
         const applyMs = performance.now() - t;
+        const partDone = syntaxTreeAvailable(part.value);
         t = performance.now();
         const rest = ensureSyntaxTree(part.value, part.value.doc.length, 60_000);
         const restMs = performance.now() - t;
         const p = takeInline();
-        log.push(`${name}に 1 文字（${cut} 回目の後で割り当てが切れる）：update ${Math.round(applyMs)} ms・残りの解析 ${Math.round(restMs)} ms（読んだ字数 ${p.chars.toLocaleString()}）`);
+        log.push(`${name}に 1 文字（${cut} 回目の確かめで割り当てが切れる）：update ${Math.round(applyMs)} ms・残りの解析 ${Math.round(restMs)} ms（読んだ字数 ${p.chars.toLocaleString()}）`);
+        // 時間切れを返し、update が途中の木で返ったこと
         expect(part.expired).toBe(true);
+        expect(partDone).toBe(false);
         expect(rest).not.toBeNull();
         // 途中で切っても、段落全体を読み直さない
         expect(p.chars).toBeLessThan(LONG_PARAGRAPH_LIMIT * 5);
         // 入力で待つのは update（途中の木を閉じる所まで）。PF4 の前は、ここで段落全体を解析していた
         expect(applyMs).toBeLessThan(1500);
-        // 残りの解析は、ふだんは 0.3〜0.5 秒（重いときはその数倍）。全体の解析の上限より短い
+        // 残りの解析は、ふだんは 0.3〜0.5 秒で、重いときはその数倍になる。この道では、update と残りの合計に 1,500 ms の上限をかけない
+        //    （負荷で揺れるため）。残りの解析だけが遅くなる退行は、全体の解析と同じ 15,000 ms の上限でしか見ない。段落全体の読み直しは字数で見る
         expect(restMs).toBeLessThan(15_000);
       }
       state = whole.value;
