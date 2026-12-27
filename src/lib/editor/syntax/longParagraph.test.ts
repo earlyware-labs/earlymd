@@ -304,6 +304,36 @@ function hugeParagraph(mb: number): string {
   return parts.join("\n");
 }
 
+/**
+ * f の間だけ、CodeMirror の解析の時間の割り当て（本文を変えた state を作るときの 20 ms。Date.now() で測る）を決まった形にする。
+ * 割り当てが切れると、CodeMirror は途中の木で返し、残りを後で解析する。切れるかどうかを実時間で決めると、
+ * 機械の負荷で通る道が変わり、時間が大きく揺れる（TF3）。
+ * - cut = null：時計を止める。割り当てが切れず、update の中で解析を終える
+ * - cut = k：k 回目の確かめまでは時間内、その次から時間切れにする
+ * clockReads は Date.now() を読んだ回数、expired は時間切れを返したか
+ */
+function withParseBudget<T>(cut: number | null, f: () => T): { value: T; clockReads: number; expired: boolean } {
+  const real = Date.now;
+  const start = real();
+  let clockReads = 0;
+  let expired = false;
+  Date.now = () => {
+    clockReads++;
+    // 1 回目は締め切りを決める読み出し。2 回目からが「時間切れか」の確かめ
+    if (cut !== null && clockReads > cut + 1) {
+      expired = true;
+      return start + 3_600_000;
+    }
+    return start;
+  };
+  try {
+    const value = f();
+    return { value, clockReads, expired };
+  } finally {
+    Date.now = real;
+  }
+}
+
 describe("大きな 1 段落（Q2 の G3 のノート）の開く・入力", () => {
   const log: string[] = [];
   afterAll(() => console.log(log.join("\n")));
@@ -327,17 +357,42 @@ describe("大きな 1 段落（Q2 の G3 のノート）の開く・入力", () 
       ["真ん中", Math.floor(text.length / 2)],
       ["先頭の近く", 200],
     ] as const) {
+      const edit = () => state.update({ changes: { from: at, insert: "x" } }).state;
+      // 1. 割り当てが切れない道：入力 1 回の後の解析を、update の中で全体の木まで終える
       t = performance.now();
-      state = state.update({ changes: { from: at, insert: "x" } }).state;
-      const tree = ensureSyntaxTree(state, state.doc.length, 60_000);
+      const whole = withParseBudget(null, edit);
+      const tree = ensureSyntaxTree(whole.value, whole.value.doc.length, 60_000);
       const ms = performance.now() - t;
       const r = takeInline();
-      log.push(`${name}に 1 文字（全体の木まで）：${Math.round(ms)} ms（読んだ字数 ${r.chars.toLocaleString()}）`);
+      log.push(`${name}に 1 文字（割り当てが切れない。全体の木まで）：${Math.round(ms)} ms（読んだ字数 ${r.chars.toLocaleString()}）`);
+      // 割り当てを Date.now() で測っていること（測り方が変わると、この試験の道が決まらなくなる）
+      expect(whole.clockReads).toBeGreaterThan(0);
       expect(tree).not.toBeNull();
       // 入力 1 回で読むのは区切った段落の数個分（PF4 の前は段落全体の 280 万字）
       expect(r.chars).toBeLessThan(LONG_PARAGRAPH_LIMIT * 5);
-      // 時間は機械の負荷で変わるので、上限はゆるく取る（PF4 の前は 6〜15 秒）
+      // 時間は機械の負荷で変わるので、上限はゆるく取る（ふだんは 10〜20 ms。PF4 の前は 6〜15 秒）
       expect(ms).toBeLessThan(1500);
+      // 2. 割り当てが切れる道（重いとき）：update は途中の木で返り、残りは後で解析する。
+      //    cut は時間切れになる位置。5 は、重いときの道と同じ字数を読む位置（真ん中で 31,647 字）
+      for (const cut of [1, 5]) {
+        t = performance.now();
+        const part = withParseBudget(cut, edit);
+        const applyMs = performance.now() - t;
+        t = performance.now();
+        const rest = ensureSyntaxTree(part.value, part.value.doc.length, 60_000);
+        const restMs = performance.now() - t;
+        const p = takeInline();
+        log.push(`${name}に 1 文字（${cut} 回目の後で割り当てが切れる）：update ${Math.round(applyMs)} ms・残りの解析 ${Math.round(restMs)} ms（読んだ字数 ${p.chars.toLocaleString()}）`);
+        expect(part.expired).toBe(true);
+        expect(rest).not.toBeNull();
+        // 途中で切っても、段落全体を読み直さない
+        expect(p.chars).toBeLessThan(LONG_PARAGRAPH_LIMIT * 5);
+        // 入力で待つのは update（途中の木を閉じる所まで）。PF4 の前は、ここで段落全体を解析していた
+        expect(applyMs).toBeLessThan(1500);
+        // 残りの解析は、ふだんは 0.3〜0.5 秒（重いときはその数倍）。全体の解析の上限より短い
+        expect(restMs).toBeLessThan(15_000);
+      }
+      state = whole.value;
     }
     // 目安（PF3 の見積もりは 8〜29 ms）の 50 倍まで
     expect(openMs).toBeLessThan(1500);
