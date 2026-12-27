@@ -693,35 +693,52 @@ fn backtick_runs_link(n: usize) -> String {
     s
 }
 
-/// 1 回空読みしてから 5 回測り、最短の時間を返す
-fn min_parse_time(text: &str) -> std::time::Duration {
-    assert_eq!(parse_note(text).links.len(), 1);
-    (0..5)
-        .map(|_| {
-            let start = std::time::Instant::now();
-            let note = parse_note(text);
-            let elapsed = start.elapsed();
-            assert_eq!(note.links.len(), 1);
-            elapsed
-        })
-        .min()
-        .unwrap_or_default()
+/// `text` を `times` 回続けて解析した時間
+fn parse_time(text: &str, times: usize) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    let mut links = 0;
+    for _ in 0..times {
+        links += parse_note(text).links.len();
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(links, times);
+    elapsed
 }
 
 #[test]
 fn unclosed_backtick_runs_take_linear_time() {
-    // N を 4 倍にすると入力は約 16 倍になる。線形なら時間も約 16 倍。
-    // 修正前の実装（表示文の再走査）は入力の 1.5 乗ほどで増え、約 64 倍になる。
-    // 1 バイトあたりの時間の比が 2 倍未満（時間の比が入力の比の 2 倍未満）なら線形とみなす
+    // N を 4 倍にすると入力は約 16 倍になる。修正前の実装（表示文の再走査）は
+    // 入力の 1.5 乗ほどで増え、1 バイトあたりの時間が約 4 倍になる。
+    // 1 バイトあたりの時間の比が 2 倍未満なら線形とみなす（線形の実装では約 0.8）。
+    // 重い PC では、小さい入力と大きい入力を別の時に測ると、混み具合の違いで比が大きくゆれる。
+    // そこで、小さい入力を入力の比の回数だけ続けて解析して測りの長さを大きい入力とそろえ、
+    // 大きい入力とすぐ続けて測る。この組を順を替えながら 9 回測り、組ごとの比の中央の値で
+    // 比べる。9 組のうち 5 組以上の比が 2 未満なら通る。線形の実装の比はふだん 2 より十分小さいので、
+    // 負荷で比が 2 以上になった組が 4 組までなら落ちない
     let small = backtick_runs_link(250);
     let large = backtick_runs_link(1000);
-    let t_small = min_parse_time(&small).as_secs_f64();
-    let t_large = min_parse_time(&large).as_secs_f64();
-    let size_ratio = large.len() as f64 / small.len() as f64;
-    let time_ratio = t_large / t_small.max(1e-9);
+    let repeat = (large.len() as f64 / small.len() as f64).round() as usize;
+    let small_bytes = (small.len() * repeat) as f64;
+    let large_bytes = large.len() as f64;
+    parse_time(&small, 1);
+    parse_time(&large, 1);
+    let mut ratios: Vec<f64> = (0..9)
+        .map(|round| {
+            let (t_small, t_large) = if round % 2 == 0 {
+                let s = parse_time(&small, repeat);
+                (s, parse_time(&large, 1))
+            } else {
+                let l = parse_time(&large, 1);
+                (parse_time(&small, repeat), l)
+            };
+            (t_large.as_secs_f64() / large_bytes) / (t_small.as_secs_f64() / small_bytes).max(1e-15)
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios[ratios.len() / 2];
     assert!(
-        time_ratio < size_ratio * 2.0,
-        "small={t_small}s ({} bytes), large={t_large}s ({} bytes), 時間の比={time_ratio:.1}, 入力の比={size_ratio:.1}",
+        median < 2.0,
+        "1 バイトあたりの時間の比の中央の値={median:.2}（組ごと：{ratios:.2?}。small={} bytes を {repeat} 回、large={} bytes）",
         small.len(),
         large.len()
     );
