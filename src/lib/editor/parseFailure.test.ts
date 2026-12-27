@@ -59,7 +59,13 @@ function view(ed: CodeMirrorEditorController) {
 
 const flush = (): Promise<void> => new Promise((r) => queueMicrotask(r));
 
-describe("構文解析の失敗の閉じ込め（F1）", () => {
+// DEEP の解析は 1 回ごとに、スタックあふれで終わるまで約 0.6 秒の CPU の仕事をする（時間は記号の数のおよそ
+// 2 乗で増える。DEEP を短くするとあふれなくなる）。代わりの構文木は前の解析の結果を持たないので、
+// 開く・入力のたびに本文全体を解析し直す。「開いて前面に出すと」の試験は 3 回（開く・入力 2 回）解析するので、
+// ふだんで約 2 秒かかり、ほかの試験と並べて CPU が混むと 2 倍を超え、vitest の既定の上限（5 秒）を超えていた。
+// 待つ出来事は無く、上限は止まった試験を止めるためだけにある（閉じ込めは例外・本文・知らせの判定で確かめる。
+// 速さはここでは確かめない）。下の describe と同じ 60 秒にする
+describe("構文解析の失敗の閉じ込め（F1）", { timeout: 60_000 }, () => {
   it("包む前の @lezer/markdown はこの本文で例外を投げ、包んだ解析器は投げない（試験の前提）", () => {
     const raw = markdown({ extensions: [GFM, obsidianSyntax] }).language.parser;
     expect(() => raw.parse(DEEP)).toThrow(RangeError);
