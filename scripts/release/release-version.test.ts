@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utime
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { windowsPowerShellEnv } from "./windows-powershell.ts";
 
 const here = import.meta.dirname;
 const helper = join(here, "release-version.ps1");
@@ -23,6 +24,8 @@ function powershell(args: string[]): PsResult {
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args], {
     encoding: "utf8",
     timeout: 120_000,
+    // PowerShell 7 から試験を流しても、Windows PowerShell が自分の標準のモジュールを読めるように（windows-powershell.ts）
+    env: windowsPowerShellEnv(),
   });
   return { status: r.status, stdout: `${r.stdout}${r.stderr}` };
 }
