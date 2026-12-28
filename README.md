@@ -95,6 +95,10 @@ npm run verify
 - [docs/contracts/frontend.md](docs/contracts/frontend.md)：画面の中の部品の間の契約
 - [docs/release/README.txt](docs/release/README.txt)：利用者向けの説明
 
+## 不具合の報告と直し
+
+不具合の報告（issue）と直し（pull request）を受け付けます。送る前に [CONTRIBUTING.md](CONTRIBUTING.md) を読んでください。セキュリティの問題は、公開の issue に書かずに [SECURITY.md](SECURITY.md) の方法で送ってください。
+
 ## ライセンス
 
 Copyright (c) 2026 Earlyware Labs
