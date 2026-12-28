@@ -1,0 +1,56 @@
+# pull request と main への push で、Windows で npm ci → npm run verify を流す。
+# 秘密の値は使わない。権限は contents: read だけにする。
+# pull_request の契機は、外から送られた pull request でも秘密の値と書き込みの権限を渡さない
+# （pull_request_target は使わない）。
+name: verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      # rustup が入れた版を、どのステップの cargo も使う（入れ損ねたときに runner の別の版で通らないように）
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-node v7.2.0。キャッシュは使わない（npm ci で毎回入れ直す）
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "26.14.0"
+          package-manager-cache: false
+
+      # Rust は runner にある rustup で、開発と同じ版を入れる（clippy と rustfmt の版で Lint の結果が変わらないように）
+      - name: Rust の道具を入れる
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 依存を入れる
+        run: npm ci
+
+      - name: npm run verify
+        run: npm run verify
