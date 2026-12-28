@@ -2,12 +2,13 @@
 // 製品の exe は使わない。目印を入れた模擬の exe と模擬のリポジトリを一時フォルダに作って package.ps1 を流す。
 // Windows の PowerShell 5.1（powershell.exe）が要る。
 
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { windowsPowerShellEnv } from "./windows-powershell.ts";
+import { pwshInheritedEnv, windowsPowerShellEnv } from "./windows-powershell.ts";
 
 const here = import.meta.dirname;
 const helper = join(here, "release-version.ps1");
@@ -20,12 +21,15 @@ interface PsResult {
   stdout: string;
 }
 
-function powershell(args: string[]): PsResult {
+/**
+ * Windows PowerShell を起こす。env の既定は PSModulePath を外した値（PowerShell 7 から試験を流しても、Windows PowerShell が
+ * 自分の標準のモジュールを読めるように。windows-powershell.ts）。引き継いだ値のままでも動くことを確かめる試験だけが env を渡す
+ */
+function powershell(args: string[], env: NodeJS.ProcessEnv = windowsPowerShellEnv()): PsResult {
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args], {
     encoding: "utf8",
     timeout: 120_000,
-    // PowerShell 7 から試験を流しても、Windows PowerShell が自分の標準のモジュールを読めるように（windows-powershell.ts）
-    env: windowsPowerShellEnv(),
+    env,
   });
   return { status: r.status, stdout: `${r.stdout}${r.stderr}` };
 }
@@ -200,13 +204,34 @@ function makeFakeRepo(root: string, o: FakeRepoOptions): void {
   utimesSync(join(root, "dist", "index.html"), t, t);
 }
 
-function runPackage(repo: string, outRoot?: string): PsResult {
+function runPackage(repo: string, outRoot?: string, env?: NodeJS.ProcessEnv, script: string = packageScript): PsResult {
   // 出力の日本語を UTF-8 で受け取るため、-Command で出力の符号化を変えてから流す
   const out = outRoot === undefined ? "" : ` -OutRoot '${outRoot}'`;
-  return powershell([
+  return powershell(
+    ["-Command", `[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '${script}' -RepoRoot '${repo}'${out}; exit $LASTEXITCODE`],
+    env,
+  );
+}
+
+/** 置き場所の中のファイル（作業のフォルダも含む）の相対パスと SHA-256 */
+function snapshot(dir: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const e of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile()) continue;
+    const full = join(e.parentPath, e.name);
+    result[full.slice(dir.length + 1)] = createHash("sha256").update(readFileSync(full)).digest("hex");
+  }
+  return result;
+}
+
+/** zip の中の名前（PSModulePath を外した Windows PowerShell の .NET で読む） */
+function zipEntries(zip: string): string[] {
+  const r = powershell([
     "-Command",
-    `[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '${packageScript}' -RepoRoot '${repo}'${out}; exit $LASTEXITCODE`,
+    `[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead('${zip}'); try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }`,
   ]);
+  expect(r.status, r.stdout).toBe(0);
+  return r.stdout.trim().split(/\r?\n/);
 }
 
 describe.runIf(isWindows)("package.ps1（模擬のリポジトリ）", () => {
@@ -373,5 +398,240 @@ describe.runIf(isWindows)("package.ps1（模擬のリポジトリ）", () => {
       expect(r.stdout).toContain("exe に手元のパスが残っている");
       expect(existsSync(out)).toBe(false);
     }
+  });
+
+  // ---- PK1：PowerShell 7 の PSModulePath を引き継いだとき・途中で止まったとき ----
+
+  const distFiles = ["earlymd-1.0.0/earlymd.exe", "earlymd-1.0.0/LICENSES.txt", "earlymd-1.0.0/README.txt", "earlymd-1.0.0-win-x64.zip"];
+  const outEntries = ["SHA256SUMS.txt", "earlymd-1.0.0", "earlymd-1.0.0-win-x64.zip"];
+  const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+  it("PowerShell 7 の PSModulePath を引き継いだまま起こしても梱包が終わり、SHA256SUMS.txt が Node.js の crypto・Get-FileHash と同じ", { timeout: 300_000 }, (ctx) => {
+    // この試験だけは PSModulePath を外さずに、PowerShell 7 から Node.js を挟んだときの値で起こす
+    const inherited = pwshInheritedEnv();
+    if (inherited === null) return ctx.skip();
+    // 前提：この値では Windows PowerShell の Get-FileHash が見つからない（CI1 で落ちたときと同じ）
+    const pre = powershell(["-Command", "if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }"], inherited);
+    expect(pre.stdout.trim(), pre.stdout).toBe("no");
+
+    const repo = join(base, "inherited");
+    makeFakeRepo(repo, { candidate: "rc2", jsDisplay: "1.0.0-rc2", exeDisplay: "1.0.0-rc2" });
+    const out = join(base, "inherited-out", "1.0.0-rc2");
+    const first = runPackage(repo, out, inherited);
+    expect(first.status, first.stdout).toBe(0);
+    // 前の出力がある置き場所でも終わる（前の zip を Expand-Archive で展開して確かめる）
+    const again = runPackage(repo, out, inherited);
+    expect(again.status, again.stdout).toBe(0);
+    expect(again.stdout).toContain("OK 前の zip の表示用の版が同じ 1.0.0-rc2 なので置き換える");
+    expect(readdirSync(out).sort()).toEqual(outEntries);
+
+    const sums = readFileSync(join(out, "SHA256SUMS.txt"), "utf8");
+    expect(sums).toBe(distFiles.map((f) => `${sha256(join(out, f))}  ${f}\n`).join(""));
+    // Get-FileHash は、PSModulePath を外した Windows PowerShell で計算する
+    const gfh = powershell(["-Command", distFiles.map((f) => `(Get-FileHash -Algorithm SHA256 -LiteralPath '${join(out, f)}').Hash.ToLowerInvariant()`).join("; ")]);
+    expect(gfh.status, gfh.stdout).toBe(0);
+    expect(gfh.stdout.trim().split(/\r?\n/)).toEqual(sums.trim().split("\n").map((line) => line.split("  ")[0]));
+
+    // zip の中の名前は、PSModulePath を外して作ったときと同じ（Windows PowerShell 5.1 の Microsoft.PowerShell.Archive の形で、区切りは \）
+    const cleanOut = join(base, "inherited-clean-out", "1.0.0-rc2");
+    const clean = runPackage(repo, cleanOut);
+    expect(clean.status, clean.stdout).toBe(0);
+    const entries = zipEntries(join(out, "earlymd-1.0.0-win-x64.zip")).sort();
+    expect(entries).toEqual(["earlymd-1.0.0\\LICENSES.txt", "earlymd-1.0.0\\README.txt", "earlymd-1.0.0\\earlymd.exe"]);
+    expect(entries).toEqual(zipEntries(join(cleanOut, "earlymd-1.0.0-win-x64.zip")).sort());
+  });
+
+  it("梱包の途中で止まっても、前の出力（展開したフォルダ・zip・SHA256SUMS.txt）を変えず、作業のフォルダを残さない", { timeout: 180_000 }, () => {
+    const repo = join(base, "fail-midway");
+    makeFakeRepo(repo, { candidate: "rc2", jsDisplay: "1.0.0-rc2", exeDisplay: "1.0.0-rc2" });
+    const out = join(base, "fail-midway-out", "1.0.0-rc2");
+    const first = runPackage(repo, out);
+    expect(first.status, first.stdout).toBe(0);
+    const before = snapshot(out);
+
+    // 利用者向けの説明の元をフォルダにして、梱包の途中（exe と LICENSES.txt を写した後）で読めなくする
+    const readmeSrc = join(repo, "docs", "release", "README.txt");
+    rmSync(readmeSrc);
+    mkdirSync(readmeSrc);
+    const r = runPackage(repo, out);
+    expect(r.status, r.stdout).toBe(1);
+    expect(r.stdout).toContain("NG 梱包の途中で止まった（前の出力は変えていない）");
+    expect(readdirSync(out).sort()).toEqual(outEntries);
+    expect(snapshot(out)).toEqual(before);
+  });
+
+  /**
+   * 別の Windows PowerShell でファイルを開いたままにする。share は他の開き方に許す共有（None なら読むことも許さない）。
+   * 開けたら "ready" の行を出す。返す関数を呼ぶと閉じ、子が終わるのを待つ。期限を過ぎれば強制的に終わらせ、
+   * それでも終わらなければ試験を落とす（子を残したまま一時フォルダの後始末に進まない）
+   */
+  async function holdOpen(path: string, share: "None" | "Read"): Promise<() => Promise<void>> {
+    const holder = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$ErrorActionPreference = 'Stop'; $f = [IO.File]::Open('${path}', 'Open', 'Read', '${share}'); try { [Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine() } finally { $f.Dispose() }`,
+      ],
+      { env: windowsPowerShellEnv(), stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let spawned = false;
+    let closed = false;
+    holder.once("spawn", () => (spawned = true));
+    const exited = new Promise<void>((resolve) => holder.once("close", () => ((closed = true), resolve())));
+    const waitClose = (ms: number) => Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, ms))]);
+    const release = async () => {
+      // 起こせなかった子（spawn の前の error）は、待つものが無い
+      if (!spawned) return;
+      holder.stdin.end();
+      await waitClose(30_000);
+      if (!closed) {
+        holder.kill();
+        await waitClose(10_000);
+      }
+      if (!closed) throw new Error("ファイルを開いておく PowerShell が終わらない");
+    };
+    let output = "";
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`ファイルを開いておく PowerShell が ready を出さない：${output}`)), 60_000);
+        const done = (err?: Error) => {
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve();
+        };
+        holder.stdout.on("data", (d: Buffer) => {
+          output += d.toString();
+          if (output.split(/\r?\n/).includes("ready")) done();
+        });
+        holder.stderr.on("data", (d: Buffer) => (output += d.toString()));
+        holder.once("error", (err) => done(err));
+        holder.once("exit", (code) => done(new Error(`ファイルを開いておく PowerShell が先に終わった（${String(code)}）：${output}`)));
+      });
+    } catch (err) {
+      await release();
+      throw err;
+    }
+    return release;
+  }
+
+  // 入れ替えで止まる場所を 2 つ試す。どちらも、2 回目は README.txt の中身を変えて、新しい出力と前の出力を違うものにする
+  for (const [label, lockedName, share] of [
+    // 前の展開したフォルダの中のファイルを共有を許さずに開く。SHA256SUMS.txt を移した後、展開したフォルダを移すところで止まる
+    ["展開したフォルダを移すところ", join("earlymd-1.0.0", "README.txt"), "None"],
+    // 前の zip を読むことだけ許して開く（前の zip の確かめは通る）。展開したフォルダも移した後、zip を移すところで止まる
+    ["zip を移すところ", "earlymd-1.0.0-win-x64.zip", "Read"],
+  ] as const) {
+    it(`前の出力と入れ替える途中（${label}）で止まれば、前の出力を元に戻し、作業のフォルダを残さない`, { timeout: 180_000 }, async () => {
+      const repo = join(base, `fail-swap-${share}`);
+      makeFakeRepo(repo, { candidate: "rc2", jsDisplay: "1.0.0-rc2", exeDisplay: "1.0.0-rc2" });
+      const out = join(base, `fail-swap-${share}-out`, "1.0.0-rc2");
+      const first = runPackage(repo, out);
+      expect(first.status, first.stdout).toBe(0);
+      const before = snapshot(out);
+      writeFile(join(repo, "docs", "release", "README.txt"), "EarlyMD {{VERSION}} changed\n");
+
+      const release = await holdOpen(join(out, lockedName), share);
+      let r: PsResult;
+      try {
+        r = runPackage(repo, out);
+      } finally {
+        await release();
+      }
+      expect(r.status, r.stdout).toBe(1);
+      expect(r.stdout).toContain("NG 前の出力と入れ替える途中で止まった");
+      expect(r.stdout).toContain("前の出力は元に戻した");
+      expect(readdirSync(out).sort()).toEqual(outEntries);
+      expect(snapshot(out)).toEqual(before);
+    });
+  }
+
+  /**
+   * package.ps1 の写しを一時フォルダに作り、新しい出力を置き場所に入れた直後（leaf の名前の物を入れた後）に止める行を足す。
+   * 入れ替えの後半で止まる道は、ふだんは起こせないので、写しで起こす。本物の package.ps1 は変えない
+   */
+  function patchedPackageScript(dir: string, hook: string): string {
+    mkdirSync(dir, { recursive: true });
+    for (const f of ["release-version.ps1", "exe-local-paths.ts"]) cpSync(join(here, f), join(dir, f));
+    const src = readFileSync(packageScript, "utf8");
+    const target = "      $placedNew.Add([string[]]$pair)\n";
+    // 書き換える行がちょうど 1 つあることを確かめる（package.ps1 が変わって、写しが何も止めなくなるのを防ぐ）
+    expect(src.split(target).length).toBe(2);
+    const script = join(dir, "package.ps1");
+    writeFileSync(script, src.replace(target, `${target}      ${hook}\n`));
+    return script;
+  }
+
+  for (const [label, leaf] of [
+    ["新しい展開したフォルダを入れた後", "earlymd-1.0.0"],
+    ["新しい zip を入れた後", "earlymd-1.0.0-win-x64.zip"],
+  ] as const) {
+    it(`入れ替えの後半（${label}）で止まっても、新しい出力を外して前の出力を元に戻す`, { timeout: 180_000 }, () => {
+      const repo = join(base, `fail-late-${leaf}`);
+      makeFakeRepo(repo, { candidate: "rc2", jsDisplay: "1.0.0-rc2", exeDisplay: "1.0.0-rc2" });
+      const out = join(base, `fail-late-${leaf}-out`, "1.0.0-rc2");
+      const first = runPackage(repo, out);
+      expect(first.status, first.stdout).toBe(0);
+      const before = snapshot(out);
+      writeFile(join(repo, "docs", "release", "README.txt"), "EarlyMD {{VERSION}} changed\n");
+
+      const script = patchedPackageScript(join(base, `fail-late-${leaf}-script`), `if ((Split-Path -Leaf $pair[1]) -ceq '${leaf}') { throw '試験で止める' }`);
+      const r = runPackage(repo, out, undefined, script);
+      expect(r.status, r.stdout).toBe(1);
+      expect(r.stdout).toContain("NG 前の出力と入れ替える途中で止まった（");
+      expect(r.stdout).toContain("試験で止める");
+      expect(r.stdout).toContain("前の出力は元に戻した");
+      expect(readdirSync(out).sort()).toEqual(outEntries);
+      expect(snapshot(out)).toEqual(before);
+    });
+  }
+
+  it("元に戻せないものがあれば、前の SHA256SUMS.txt を戻さず、前の出力を含む作業のフォルダを残す", { timeout: 180_000 }, () => {
+    const repo = join(base, "fail-restore");
+    makeFakeRepo(repo, { candidate: "rc2", jsDisplay: "1.0.0-rc2", exeDisplay: "1.0.0-rc2" });
+    const out = join(base, "fail-restore-out", "1.0.0-rc2");
+    const first = runPackage(repo, out);
+    expect(first.status, first.stdout).toBe(0);
+    const before = snapshot(out);
+    writeFile(join(repo, "docs", "release", "README.txt"), "EarlyMD {{VERSION}} changed\n");
+
+    // 新しい展開したフォルダを入れた直後に、その中のファイルを（梱包の PowerShell 自身が）開いたままにして止める。
+    // 新しい展開したフォルダを外せず、前の展開したフォルダも戻せない。前の zip だけが戻る
+    const script = patchedPackageScript(
+      join(base, "fail-restore-script"),
+      `if ((Split-Path -Leaf $pair[1]) -ceq 'earlymd-1.0.0') { $global:pk1Hold = [IO.File]::Open((Join-Path $pair[1] 'README.txt'), 'Open', 'Read', 'None'); throw '試験で止める' }`,
+    );
+    const r = runPackage(repo, out, undefined, script);
+    expect(r.status, r.stdout).toBe(1);
+    expect(r.stdout).toContain("元に戻せなかった");
+    expect(r.stdout).toContain("前の SHA256SUMS.txt は戻していない");
+    expect(r.stdout).not.toContain("前の出力は元に戻した");
+
+    const entries = readdirSync(out);
+    const work = entries.filter((e) => e.startsWith(".earlymd-package-"));
+    expect(work).toHaveLength(1);
+    // 置き場所：新しい展開したフォルダ（外せなかった）と前の zip。SHA256SUMS.txt は無い（新旧が混ざった所に並べない）
+    expect(entries.filter((e) => !e.startsWith(".earlymd-package-")).sort()).toEqual(["earlymd-1.0.0", "earlymd-1.0.0-win-x64.zip"]);
+    expect(sha256(join(out, "earlymd-1.0.0-win-x64.zip"))).toBe(before["earlymd-1.0.0-win-x64.zip"]);
+    expect(readFileSync(join(out, "earlymd-1.0.0", "README.txt"), "utf8")).toContain("changed");
+    // 前の展開したフォルダと前の SHA256SUMS.txt は、作業のフォルダの previous\ にそのまま残る
+    const previous = join(out, work[0] ?? "", "previous");
+    expect(readdirSync(previous).sort()).toEqual(["SHA256SUMS.txt", "earlymd-1.0.0"]);
+    for (const f of ["SHA256SUMS.txt", join("earlymd-1.0.0", "earlymd.exe"), join("earlymd-1.0.0", "LICENSES.txt"), join("earlymd-1.0.0", "README.txt")]) {
+      expect(sha256(join(previous, f)), f).toBe(before[f]);
+    }
+  });
+
+  it("置き場所に SHA256SUMS.txt という名前のフォルダがあれば、何も変えずに止める", { timeout: 120_000 }, () => {
+    const repo = join(base, "sums-dir");
+    makeFakeRepo(repo, { candidate: "rc2", jsDisplay: "1.0.0-rc2", exeDisplay: "1.0.0-rc2" });
+    const out = join(base, "sums-dir-out", "1.0.0-rc2");
+    writeFile(join(out, "SHA256SUMS.txt", "keep.txt"), "keep");
+    const r = runPackage(repo, out);
+    expect(r.status, r.stdout).toBe(1);
+    expect(r.stdout).toContain("SHA256SUMS.txt がフォルダで");
+    expect(readdirSync(out)).toEqual(["SHA256SUMS.txt"]);
+    expect(readFileSync(join(out, "SHA256SUMS.txt", "keep.txt"), "utf8")).toBe("keep");
   });
 });

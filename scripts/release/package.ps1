@@ -20,6 +20,14 @@
 #     無い（scripts/release/exe-local-paths.ts。Node.js が要る）。手元のパスを置き換えた exe は scripts\release\build.ps1 で作る
 #   - 置き場所に前の出力（earlymd-<版>\・zip）があるときは、展開したフォルダの exe と zip の中の exe のそれぞれの目印が
 #     表示用の版と同じ場合だけ置き換える。確かめられなければ何も変えずに止める（-OutRoot を省いた dist-release\ でも同じ）
+#   以下は PK1 で追加：
+#   - SHA-256 は .NET で計算し、zip は動いている PowerShell に付いてくる Microsoft.PowerShell.Archive で作る。PowerShell 7 から
+#     cmd や Node.js を挟んで起こし、PowerShell 7 の PSModulePath を引き継いでも、同じ形の配布物を作る
+#   - 新しい出力は置き場所の中の作業のフォルダ（.earlymd-package-<id>\）で作り、確かめ終えてから前の出力と入れ替える。
+#     入れ替える前に止まれば、前の出力（展開したフォルダ・zip・SHA256SUMS.txt）は変えない。入れ替えの途中で止まれば
+#     前の出力を元に戻す。戻せなければ、作業のフォルダ（前の出力を含む）を残して場所を案内する
+#   - 同じ置き場所に向けて package.ps1 を並べて流さない。前の出力の版を確かめてから入れ替えるまでの間に、ほかの梱包が
+#     置き場所を変えると、確かめていない出力を置き換えうる（置き場所の鍵は取らない）
 # 出力：dist-release\earlymd-<版>\（exe・LICENSES.txt・README.txt）、dist-release\earlymd-<版>-win-x64.zip、
 #       dist-release\SHA256SUMS.txt。dist-release\ は Git の対象外。zip・フォルダの名前は版の番号だけ（候補の名前を付けない）。
 #       README.txt の見出しには表示用の版を差し込む。
@@ -38,7 +46,25 @@ if (-not $OutRootGiven) { $OutRoot = Join-Path $repo 'dist-release' }
 $utf8 = New-Object Text.UTF8Encoding $false
 function Read-Text([string]$path) { return [IO.File]::ReadAllText($path, $utf8) }
 function Fail([string]$msg) { Write-Host "NG $msg"; exit 1 }
-function Sha([string]$path) { return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() }
+# SHA-256（小文字の 16 進）。Get-FileHash は使わない。Windows PowerShell 5.1 の Get-FileHash は
+# Microsoft.PowerShell.Utility のスクリプトの中の関数で、PowerShell 7 の PSModulePath を引き継ぐと見つからなくなる（PK1）
+function Sha([string]$path) {
+  $stream = [IO.File]::OpenRead($path)
+  try {
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $bytes = $hasher.ComputeHash($stream) } finally { $hasher.Dispose() }
+  } finally { $stream.Dispose() }
+  return (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
+}
+# 名前の付け替えで移す（フォルダもファイルも。付け替えられなければ例外で、何も動かさない）。PK1
+function Move-PathByRename([string]$from, [string]$to) {
+  if ([IO.Directory]::Exists($from)) { [IO.Directory]::Move($from, $to) } else { [IO.File]::Move($from, $to) }
+}
+# zip の作成と展開（Compress-Archive・Expand-Archive）は、動いている PowerShell に付いてくる Microsoft.PowerShell.Archive で
+# 行う。PSModulePath から探すと、PowerShell 7 の値を引き継いだ Windows PowerShell 5.1 は PowerShell 7 の版を読む。
+# その版の Expand-Archive は 5.1 で動かず、Compress-Archive は zip の中の区切りを \ でなく / にする（PK1）
+$archiveModule = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Archive'
+try { Import-Module -Name $archiveModule -Force } catch { Fail "Microsoft.PowerShell.Archive を読めない（$archiveModule）：$($_.Exception.Message)" }
 
 # 1. 版の番号
 $versions = [ordered]@{}
@@ -144,44 +170,113 @@ if (Test-Path -LiteralPath $zip) {
   if ($zipProblem -ne '') { Fail "前の zip $zip を置き換えない（$zipProblem）。別の候補の配布物なら移し、要らなければ消してからやり直す" }
   Write-Host "OK 前の zip の表示用の版が同じ $display なので置き換える：$zip"
 }
+# 入れ替えでは置き場所の SHA256SUMS.txt も名前ごと移して消すので、同じ名前のフォルダがあれば何も変えずに止める
+# （展開したフォルダは中の exe を、zip は展開して、上で確かめている）（PK1）
+if ([IO.Directory]::Exists($sums)) { Fail "$sums がフォルダで、前の SHA256SUMS.txt として置き換えられない。中身を確かめ、要らなければ消してからやり直す" }
 New-Item -ItemType Directory -Force $OutRoot | Out-Null
-if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'earlymd.exe')
-Copy-Item -LiteralPath $lic -Destination (Join-Path $stage 'LICENSES.txt')
-# 利用者向けの説明：表示用の版を差し込み、メモ帳で確実に読めるよう CRLF・UTF-8（BOM 付き）にする
-$readme = (Read-Text (Join-Path $repo 'docs\release\README.txt')).Replace('{{VERSION}}', $display) -replace "`r?`n", "`r`n"
-[IO.File]::WriteAllText((Join-Path $stage 'README.txt'), $readme, (New-Object Text.UTF8Encoding $true))
-if ((Sha (Join-Path $stage 'earlymd.exe')) -ne (Sha $exe)) { Fail '写した exe がビルドの exe と違う' }
-$stagedProblem = Get-EarlyMdExeMarkerProblem (Join-Path $stage 'earlymd.exe') $display
-if ($stagedProblem -ne '') { Fail "梱包した $stagedProblem" }
-Write-Host "OK 梱包した exe の表示用の版の目印が $display"
-Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
-
-# 4. zip を展開して中身を比べる
+# 新しい出力は置き場所の中の作業のフォルダで作り、確かめ終えてから前の出力と入れ替える（PK1）。
+# 入れ替える前に止まれば、前の出力（展開したフォルダ・zip・SHA256SUMS.txt）は変えず、作業のフォルダを消す
+$work = Join-Path $OutRoot ".earlymd-package-$([guid]::NewGuid().ToString('N'))"
 $check = Join-Path ([IO.Path]::GetTempPath()) "earlymd-r1-zipcheck-$([guid]::NewGuid().ToString('N'))"
+$keepWork = $false
 try {
-  Expand-Archive -LiteralPath $zip -DestinationPath $check
-  $files = @('earlymd.exe', 'LICENSES.txt', 'README.txt')
-  $inZip = @(Get-ChildItem -LiteralPath (Join-Path $check $name) -Recurse -File | ForEach-Object Name | Sort-Object)
-  if (($inZip -join ',') -ne (($files | Sort-Object) -join ',')) { Fail "zip の中身が想定と違う：$($inZip -join ', ')" }
-  foreach ($f in $files) {
-    if ((Sha (Join-Path (Join-Path $check $name) $f)) -ne (Sha (Join-Path $stage $f))) { Fail "zip の中の $f が梱包前と違う" }
-  }
-  Write-Host 'OK zip を展開した中身が梱包前と同じ（3 ファイル）'
-} finally {
-  if (Test-Path -LiteralPath $check) { Remove-Item -LiteralPath $check -Recurse -Force }
-}
+  $newStage = Join-Path $work $name
+  $newZip = Join-Path $work "$name-win-x64.zip"
+  $newSums = Join-Path $work 'SHA256SUMS.txt'
+  try {
+    New-Item -ItemType Directory $newStage | Out-Null
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $newStage 'earlymd.exe')
+    Copy-Item -LiteralPath $lic -Destination (Join-Path $newStage 'LICENSES.txt')
+    # 利用者向けの説明：表示用の版を差し込み、メモ帳で確実に読めるよう CRLF・UTF-8（BOM 付き）にする
+    $readme = (Read-Text (Join-Path $repo 'docs\release\README.txt')).Replace('{{VERSION}}', $display) -replace "`r?`n", "`r`n"
+    [IO.File]::WriteAllText((Join-Path $newStage 'README.txt'), $readme, (New-Object Text.UTF8Encoding $true))
+    if ((Sha (Join-Path $newStage 'earlymd.exe')) -ne (Sha $exe)) { Fail '写した exe がビルドの exe と違う' }
+    $stagedProblem = Get-EarlyMdExeMarkerProblem (Join-Path $newStage 'earlymd.exe') $display
+    if ($stagedProblem -ne '') { Fail "梱包した $stagedProblem" }
+    Write-Host "OK 梱包した exe の表示用の版の目印が $display"
+    Compress-Archive -Path $newStage -DestinationPath $newZip -CompressionLevel Optimal
 
-# 5. SHA-256 の記録（sha256sum と同じ形）
-$lines = @(
-  "$(Sha (Join-Path $stage 'earlymd.exe'))  $name/earlymd.exe",
-  "$(Sha (Join-Path $stage 'LICENSES.txt'))  $name/LICENSES.txt",
-  "$(Sha (Join-Path $stage 'README.txt'))  $name/README.txt",
-  "$(Sha $zip)  $name-win-x64.zip"
-)
-[IO.File]::WriteAllText($sums, (($lines -join "`n") + "`n"), $utf8)
+    # 4. zip を展開して中身を比べる
+    Expand-Archive -LiteralPath $newZip -DestinationPath $check
+    $files = @('earlymd.exe', 'LICENSES.txt', 'README.txt')
+    $inZip = @(Get-ChildItem -LiteralPath (Join-Path $check $name) -Recurse -File | ForEach-Object Name | Sort-Object)
+    if (($inZip -join ',') -ne (($files | Sort-Object) -join ',')) { Fail "zip の中身が想定と違う：$($inZip -join ', ')" }
+    foreach ($f in $files) {
+      if ((Sha (Join-Path (Join-Path $check $name) $f)) -ne (Sha (Join-Path $newStage $f))) { Fail "zip の中の $f が梱包前と違う" }
+    }
+    Write-Host 'OK zip を展開した中身が梱包前と同じ（3 ファイル）'
+
+    # 5. SHA-256 の記録（sha256sum と同じ形）
+    $lines = @(
+      "$(Sha (Join-Path $newStage 'earlymd.exe'))  $name/earlymd.exe",
+      "$(Sha (Join-Path $newStage 'LICENSES.txt'))  $name/LICENSES.txt",
+      "$(Sha (Join-Path $newStage 'README.txt'))  $name/README.txt",
+      "$(Sha $newZip)  $name-win-x64.zip"
+    )
+    [IO.File]::WriteAllText($newSums, (($lines -join "`n") + "`n"), $utf8)
+  } catch { Fail "梱包の途中で止まった（前の出力は変えていない）：$($_.Exception.Message)" }
+
+  # 6. 前の出力と入れ替える。前の出力は作業のフォルダの previous\ に移してから消す。
+  # 先に SHA256SUMS.txt を移し、新しい出力と前の SHA256SUMS.txt が並ばないようにする。
+  # 移すのは名前の付け替え（.NET の Move）で行う。Move-Item はフォルダの付け替えに失敗すると中のファイルを 1 つずつ移すので、
+  # 中のファイルが開かれていると、前の展開したフォルダが 2 か所に分かれる。
+  # 前の出力を移し始めてから、入れ替えか元に戻すのを終えるまでは、作業のフォルダを消さない（Ctrl+C などで止まっても残す）。
+  # 元に戻すときは、ある・無いを調べ直さず、移し終えたものの控え（$movedOld・$placedNew）に従う
+  $previous = Join-Path $work 'previous'
+  New-Item -ItemType Directory $previous | Out-Null
+  $movedOld = New-Object 'System.Collections.Generic.List[string[]]'
+  $placedNew = New-Object 'System.Collections.Generic.List[string[]]'
+  $keepWork = $true
+  try {
+    foreach ($old in $sums, $stage, $zip) {
+      if ([IO.Directory]::Exists($old) -or [IO.File]::Exists($old)) {
+        $to = Join-Path $previous (Split-Path -Leaf $old)
+        Move-PathByRename $old $to
+        $movedOld.Add([string[]]@($old, $to))
+      }
+    }
+    foreach ($pair in @(@($newStage, $stage), @($newZip, $zip), @($newSums, $sums))) {
+      Move-PathByRename $pair[0] $pair[1]
+      $placedNew.Add([string[]]$pair)
+    }
+    $keepWork = $false
+  } catch {
+    $swapError = $_.Exception.Message
+    # 戻す：置き場所に入れた新しい出力を、入れたのと逆の順に作業のフォルダに戻す。次に、前の展開したフォルダと zip を戻す。
+    # 前の SHA256SUMS.txt は、ほかがすべて戻ったときだけ戻す（新旧が混ざった置き場所に前の SHA256SUMS.txt を並べない）。
+    # 1 つ戻せなくても残りは続け、戻せなかったものを案内する
+    $notRestored = @()
+    for ($i = $placedNew.Count - 1; $i -ge 0; $i--) {
+      $p = $placedNew[$i]
+      try { Move-PathByRename $p[1] $p[0] } catch { $notRestored += "新しい $(Split-Path -Leaf $p[1]) を置き場所から外せない（$($_.Exception.Message)）" }
+    }
+    $oldSums = $null
+    foreach ($m in $movedOld) {
+      if ($m[0] -ceq $sums) { $oldSums = $m; continue }
+      try { Move-PathByRename $m[1] $m[0] } catch { $notRestored += "前の $(Split-Path -Leaf $m[0]) を戻せない（$($_.Exception.Message)）" }
+    }
+    if ($null -ne $oldSums) {
+      if ($notRestored.Count -gt 0) { $notRestored += "前の SHA256SUMS.txt は戻していない" }
+      else {
+        try { Move-PathByRename $oldSums[1] $oldSums[0] } catch { $notRestored += "前の SHA256SUMS.txt を戻せない（$($_.Exception.Message)）" }
+      }
+    }
+    if ($notRestored.Count -gt 0) {
+      Fail "前の出力と入れ替える途中で止まり（$swapError）、元に戻せなかった：$($notRestored -join '／')。作業のフォルダ $work を残した（前の出力は previous\ にある）。戻すか消してからやり直す"
+    }
+    $keepWork = $false
+    Fail "前の出力と入れ替える途中で止まった（$swapError）。前の出力は元に戻した"
+  }
+} finally {
+  # 後始末はそれぞれ別に行う。一時の展開を消せなくても、作業のフォルダの後始末は続ける
+  try { if (Test-Path -LiteralPath $check) { Remove-Item -LiteralPath $check -Recurse -Force } } catch { Write-Host "注意 一時のフォルダを消せなかった：$check（$($_.Exception.Message)）" }
+  if ($keepWork) {
+    if (Test-Path -LiteralPath $work) { Write-Host "注意 作業のフォルダを残した：$work" }
+  } elseif (Test-Path -LiteralPath $work) {
+    # 入れ替えの後なら、消せなくても配布物はできている。残った作業のフォルダ（前の出力を含む）は手で消す
+    try { Remove-Item -LiteralPath $work -Recurse -Force } catch { Write-Host "注意 作業のフォルダを消せなかった：$work（$($_.Exception.Message)）" }
+  }
+}
 $lines | ForEach-Object { Write-Host $_ }
 Write-Host "exe：$((Get-Item -LiteralPath $exe).Length) バイト／zip：$((Get-Item -LiteralPath $zip).Length) バイト"
 Write-Host "ALL OK 配布物（表示用の版 $display）：$zip"
