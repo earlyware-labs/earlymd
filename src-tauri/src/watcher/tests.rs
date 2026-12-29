@@ -3847,6 +3847,49 @@ fn queue_waits_have_the_documented_values() {
     assert_eq!(d.worker.rescan_delay, Duration::from_secs(1));
 }
 
+/// 処理役は、まとめの時刻とゆっくりの調べ直しの時刻の早い方に起きる。片方しか無ければ、その時刻に起きる
+#[test]
+fn queue_wakes_at_the_earlier_of_the_two_times() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let (early, late) = (Some(d.at(100)), Some(d.at(250)));
+    for (deadline, stale_at, wake) in [
+        (None, None, None),
+        (late, None, late),
+        (None, late, late),
+        (late, early, early),
+        (early, late, early),
+    ] {
+        d.worker.deadline = deadline;
+        d.worker.stale_at = stale_at;
+        assert_eq!(d.worker.next_wake(), wake, "{deadline:?} {stale_at:?}");
+    }
+}
+
+/// ゆっくりの調べ直しに入ったパスとその配下には、まとめが空でも、索引が読んだ指紋を使わない
+#[test]
+fn queue_fill_skips_the_paths_waiting_for_the_slow_retry() {
+    let sb = Sandbox::new();
+    for rel in ["dir/under.md", "ok.md", "slow.md"] {
+        sb.write(rel, rel);
+    }
+    let mut d = Driven::unfilled(&sb);
+    for (k, op) in [
+        (key("slow.md"), Op::Path("slow.md".into())),
+        (Worker::tree_key("dir"), Op::Tree("dir".into())),
+    ] {
+        d.worker.retries.insert(k.clone(), MAX_RETRIES + 1);
+        d.worker.stale.insert(k, op);
+    }
+    d.worker.stale_at = Some(d.at(5000));
+    assert!(d.worker.batch.ops.is_empty());
+    let read = d.note_fingerprints();
+    assert!(d.worker.handle(Msg::Fill(read), d.at(10)));
+    assert_eq!(d.snapshot_fp("slow.md"), None);
+    assert_eq!(d.snapshot_fp("dir/under.md"), None);
+    assert_eq!(d.snapshot_fp("ok.md"), Some(disk_fp(&sb, "ok.md")));
+}
+
 /// 部分木の照合をはさんだ同じパスの単独の照合は、まとめずにもう一度行う
 #[test]
 fn queue_same_path_is_reconciled_again_after_a_tree() {
@@ -4353,6 +4396,22 @@ fn queue_diff_order_and_deferral_units() {
     );
 }
 
+/// 走査で無くなったフォルダの配下に、照合から外したパスがあるだけでも（書き換え中の印は無い）、親を消さずに
+/// 部分木で後回しにする
+#[test]
+fn queue_gone_folder_with_an_excluded_child_is_deferred_as_a_tree() {
+    let sb = Sandbox::new();
+    sb.write("dir/n.md", "n");
+    let mut d = Driven::installed(&sb);
+    fs::remove_dir_all(sb.path("dir")).unwrap();
+    let mut out = Out::default();
+    d.worker
+        .diff(None, vec![], &HashSet::from([key("dir/n.md")]), &mut out);
+    assert!(out.changes.is_empty(), "{:?}", out.changes);
+    assert_eq!(ops_text(&out.deferred), [r#"Tree("dir")"#]);
+    assert!(d.worker.snapshot.contains_key("dir"));
+}
+
 /// 未解決のキーは、フォルダの項目は単独の照合で、ファイルは内容を確かめたときに、フォルダの配下は部分木の
 /// 走査ができたときに、それぞれ解ける。フォルダの単独の照合では、配下のキーは解けない
 #[test]
@@ -4396,19 +4455,55 @@ fn queue_unresolved_keys_are_settled_by_their_own_check() {
     assert!(left(&d).is_empty());
 }
 
-/// フォルダを移したとき、200 ミリ秒ごとに調べ直している途中の配下のキーは、回数も未解決も移さずに消し、移動先の
-/// 部分木を積む
+/// 部分木の走査で、配下のフォルダが無くなったと確かめたときも、そのフォルダの項目・配下のキーが解ける。
+/// 残っているフォルダのキーは、走査の結果に載っただけでは解けない
 #[test]
-fn queue_move_forgets_short_interval_retries_and_queues_the_destination() {
+fn queue_tree_scan_settles_the_keys_of_a_gone_subfolder() {
     let sb = Sandbox::new();
-    sb.write("dir/x.md", "x");
+    sb.write("p/sub/x.md", "x");
+    sb.write("p/stay/y.md", "y");
     let mut d = Driven::installed(&sb);
-    d.worker.retries.insert("dir/x.md".into(), 3);
+    let stay = Worker::tree_key("p/stay");
     d.worker.rescan = Some(Rescan {
         scanned: true,
         failures: 0,
         retry_at: None,
-        unresolved: ["dir/x.md".to_string()].into(),
+        unresolved: [
+            "p/sub",
+            "p/sub/x.md",
+            &Worker::tree_key("p/sub"),
+            stay.as_str(),
+        ]
+        .map(String::from)
+        .into(),
+    });
+    fs::remove_dir_all(sb.path("p/sub")).unwrap();
+    d.worker.apply_ops(vec![Op::Tree("p".into())]);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("p/sub", EntryKind::Folder)]
+    );
+    assert_eq!(
+        d.worker.rescan.as_ref().unwrap().unresolved,
+        HashSet::from([stay])
+    );
+}
+
+/// フォルダを移したとき、ゆっくりの調べ直しに無い配下のキーは、回数も未解決も移さずに消し、移動先の部分木を積む。
+/// 200 ミリ秒ごとに調べ直している途中のキー（回数だけ）と、上限を超えた後にまとめへ移ったキー（回数と未解決）の両方
+#[test]
+fn queue_move_forgets_short_interval_retries_and_queues_the_destination() {
+    let sb = Sandbox::new();
+    sb.write("dir/x.md", "x");
+    sb.write("dir/y.md", "y");
+    let mut d = Driven::installed(&sb);
+    d.worker.retries.insert("dir/x.md".into(), 3);
+    d.worker.retries.insert("dir/y.md".into(), MAX_RETRIES + 1);
+    d.worker.rescan = Some(Rescan {
+        scanned: true,
+        failures: 0,
+        retry_at: None,
+        unresolved: ["dir/y.md".to_string()].into(),
     });
     let op = d.begin(&["dir", "moved"]);
     fs::rename(sb.path("dir"), sb.path("moved")).unwrap();
