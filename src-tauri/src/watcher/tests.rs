@@ -4573,6 +4573,28 @@ fn queue_unresolved_new_file_stays_unresolved_while_its_parent_is_busy() {
     assert_eq!(ops_text_of_stale(&d), [r#"Path("dir/other.md")"#]);
 }
 
+/// 届いた名前と実体の名前が違うファイルを写しに加えたとき、解くのは実体の名前のキーである。届いた名前を実際の
+/// 名前とする別の項目が写しにあるときに、その項目の未解決のキーを解かない
+#[test]
+fn queue_added_file_settles_the_key_of_its_real_name() {
+    let sb = Sandbox::new();
+    sb.write("longna~1.md", "other");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("longna~1.md")).unwrap();
+    sb.write("long name.md", "new");
+    d.worker
+        .probe_aliases
+        .insert("longna~1.md".into(), "long name.md".into());
+    set_unresolved(&mut d, &["long name.md", "longna~1.md"]);
+    let deferred = d.worker.apply_ops(vec![Op::Path("longna~1.md".into())]);
+    assert!(deferred.is_empty());
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_created("long name.md", EntryKind::Note)]
+    );
+    assert_eq!(unresolved(&d), ["longna~1.md"]);
+}
+
 /// 写しに無いファイルを加えても、調べ直しの回数は消さない。次に読めなかったときは、続きの回数で 5 秒ごとの
 /// 調べ直しに入るので、後から届いた名前変更の組より先に照合されない
 #[test]

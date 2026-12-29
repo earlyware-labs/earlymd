@@ -1000,6 +1000,9 @@ struct Worker {
     /// 状態を読めないことにするパスのキー（テスト用。[`Worker::probe`] が失敗する）
     #[cfg(test)]
     probe_errors: HashSet<String>,
+    /// 短い名前（8.3 形式）の代わり（テスト用。このキーのパスを調べると、値のパスの項目が見つかる）
+    #[cfg(test)]
+    probe_aliases: HashMap<String, String>,
     /// 内容の照合のためにファイルを読んだ回数（テストで、照合の重さを数える）
     #[cfg(test)]
     fingerprint_reads: usize,
@@ -1033,6 +1036,8 @@ impl Worker {
             scan_hook: None,
             #[cfg(test)]
             probe_errors: HashSet::new(),
+            #[cfg(test)]
+            probe_aliases: HashMap::new(),
             #[cfg(test)]
             fingerprint_reads: 0,
         }
@@ -1292,6 +1297,11 @@ impl Worker {
         if self.probe_errors.contains(&key(rel)) {
             return Err(io::Error::other("テストで読めなくした"));
         }
+        #[cfg(test)]
+        let rel = self
+            .probe_aliases
+            .get(&key(rel))
+            .map_or(rel, String::as_str);
         let resolved = match self
             .vault
             .resolve(&VaultPath(rel.to_string()), PathUse::Access)
