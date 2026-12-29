@@ -288,6 +288,67 @@ describe.each(MOVES)("$label を移動しても、未保存の内容が失われ
     expect(displayStatus(f.doc(a))).toBe("saved");
   });
 
+  it("外部の書き換えの通知が付け替えより先に届いて捨てられても、移動後のパスを読み直す", async () => {
+    const a = await f.open(NOTE);
+    // 移動後のパスの通知は、そのパスのタブがまだ無いので使われない。通知が無いのと同じ形にする
+    const ignored = vi.spyOn(f.manager, "handleVaultChanged").mockImplementation(() => {});
+    f.mock.externalWrite(NOTE, "外部\n");
+    expect(await move()).toEqual({ ok: true, to: dest });
+    await tick();
+    await f.manager.settleExternal();
+    ignored.mockRestore();
+    expect(f.text(a)).toBe("外部\n");
+    expect(f.doc(a).path).toBe(to);
+    expect(f.doc(a).fingerprint).toEqual(await f.diskFingerprint(to));
+    expect(displayStatus(f.doc(a))).toBe("saved");
+  });
+
+  it("同じ形で未保存の入力があれば、入力を保ち、次の保存で競合を尋ねる", async () => {
+    const a = await f.open(NOTE);
+    const ignored = vi.spyOn(f.manager, "handleVaultChanged").mockImplementation(() => {});
+    f.mock.externalWrite(NOTE, "外部\n");
+    f.type(a, "自分");
+    expect(await move()).toEqual({ ok: true, to: dest });
+    await tick();
+    await f.manager.settleExternal();
+    ignored.mockRestore();
+    expect(f.text(a)).toBe("自分# 会議\n");
+    await tick(3000);
+    expect(f.doc(a).phase).toBe("conflict");
+    expect(f.mock.fileText(to)).toBe("外部\n");
+  });
+
+  it("移動の途中の書き換え（after の更新日時が空）でも、移動後のパスを読み直す", async () => {
+    const a = await f.open(NOTE);
+    const ignored = vi.spyOn(f.manager, "handleVaultChanged").mockImplementation(() => {});
+    const moved = await moveEntry(
+      f.ctx,
+      { from, to: dest, updateLinks: false },
+      {
+        renameEntry: async (args) => {
+          const result = await ipc.renameEntry(args);
+          f.mock.externalWrite(to, "外部\n");
+          return { ...result, moved: result.moved.map((m) => ({ ...m, after: { ...m.before, modified: "" } })) };
+        },
+        onRetargeted: f.ctx.onRetargeted,
+      },
+    );
+    expect(moved.ok).toBe(true);
+    await tick();
+    await f.manager.settleExternal();
+    ignored.mockRestore();
+    expect(f.text(a)).toBe("外部\n");
+    expect(f.doc(a).fingerprint).toEqual(await f.diskFingerprint(to));
+  });
+
+  it("外部の書き換えが無ければ、移動の後に読み直さない", async () => {
+    await f.open(NOTE);
+    const before = f.mock.calls.filter((c) => c.command === "read_note").length;
+    expect(await move()).toEqual({ ok: true, to: dest });
+    await tick();
+    expect(f.mock.calls.filter((c) => c.command === "read_note")).toHaveLength(before);
+  });
+
   /** 未保存の内容がある状態で外部から書き換えられ、保存が競合で止まった状態にする。 */
   async function conflicted(): Promise<DocId> {
     const a = await f.open(NOTE);

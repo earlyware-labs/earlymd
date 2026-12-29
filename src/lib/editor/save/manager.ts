@@ -844,6 +844,9 @@ export class SaveManager {
    * 移動前の指紋のままでは上書きがもう一度競合になるため。
    * 引き継ぐのは、覚えている指紋が移動直前のディスクの指紋と同じときだけ（fingerprintAfterMove と同じ規則。
    * 競合の後にさらに外部で変更されていたら引き継がず、上書きは競合になって尋ね直す）。
+   *
+   * タブの基準が移動の後のディスクの指紋と違えば、移動の前か途中に外部が書き換えている。監視が移動後のパスで送る
+   * modified は、付け替えより先に届くと捨てられる（そのパスのタブがまだ無い）。そこで、ここでも移動後のパスを確かめる。
    */
   handleRetargeted(docId: DocId, moved: MovedNote): void {
     // アプリで付け替えた先には、ファイルがある
@@ -859,6 +862,7 @@ export class SaveManager {
         n.retarget = ext.retarget;
       }
     }
+    this.#checkAfterMove(docId, moved);
     const entry = this.#entries.get(docId);
     if (!entry) return;
     if (entry.conflictDisk !== null) entry.conflictDisk = fingerprintAfterMove(entry.conflictDisk, moved);
@@ -866,6 +870,17 @@ export class SaveManager {
       // 「上書き」を選んだ保存が、移動の間、待たされている
       entry.override = { kind: "disk", fingerprint: fingerprintAfterMove(entry.override.fingerprint, moved) };
     }
+  }
+
+  /**
+   * 移動の前か途中に外部が書き換えていれば、移動後のパスを、外部の変更の通知を受けたときと同じ処理で確かめる。
+   * 移動の途中の書き換えでは、moved.after の更新日時が空になる。保存中・競合中などは、その流れが外部の変更を扱う。
+   */
+  #checkAfterMove(docId: DocId, moved: MovedNote): void {
+    const doc = this.#d.documents.get(docId);
+    if (!doc || doc.phase !== "idle") return;
+    if (moved.after.modified !== "" && sameFingerprint(doc.fingerprint, moved.after)) return;
+    this.#queueExternal(docId, this.#d.vaultSession(), doc.path, (n) => this.#onExternalPresent(docId, n, null));
   }
 
   // ───────────── 外部変更（vault-changed） ─────────────

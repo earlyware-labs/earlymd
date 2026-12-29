@@ -1,0 +1,1211 @@
+//! WX1F：監視の取りこぼしの形を、本物のファイル操作で起こしてみる試験。
+//!
+//! どれも `#[ignore]` で、ふだんの試験には入らない。流し方：
+//!
+//! ```text
+//! cargo test repro_ -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! - 監視は製品と同じつなぎ方で動かす（`ReadDirectoryChangesW` の読み取り → 処理役）。読み取りの設定も
+//!   製品の既定のまま使う（`repro_storm_small_buffer` だけは、バッファを小さくする）。
+//! - 順を強制する差し込み口（`Gap`・`scan_hook`・`inject` での記録の送り込み）は、再現には使わない。
+//!   `inject` を使うのは、試行が落ち着いた後に写しを調べるときだけである（[`Rig::snapshot_diff`]）。
+//! - 外部の変更は、試験のスレッドが `std::fs` で本物のディスクに行う。アプリの操作は、コマンドと同じ関数
+//!   （`rename_entry_watched`・`create_folder_watched`・`save_note_watched`）を呼ぶ。
+//! - 1 つの形につき、決めた遅れで同じ手順を繰り返し、起きた回数を数える。上限は 200 回か 10 分である。
+//!   回数は環境変数 `WX1F_N`、並べて流すスレッドの数は `WX1F_THREADS`（既定 4）で変えられる。
+//! - 起きたかどうかは、届いた `vault-changed` を当てはめた一覧と、ディスクを走査した一覧を比べて決める。
+//!   名前変更が分かれる形は、`renamed` が届いたかで決める。書き換えが届かない形は、ディスクの内容と同じ
+//!   指紋の `modified` が届いたかで決める。
+//! - 処理役が受けた記録は、同じフォルダにもう 1 つ読み取りを開いて記録する。記録の中身と順は処理役のものと
+//!   同じだが、1 回の読み取りに入る記録の区切りは違うことがある。
+//!
+//! フォルダとファイルは、すべて `%TEMP%\earlymd-a4-test-*` の下に作る。
+
+use super::*;
+use crate::fs_ops::entries::{create_folder_watched, rename_entry_watched};
+use crate::ipc::commands::RenameEntryArgs;
+
+// ───────────── 準備 ─────────────
+
+/// 時刻（マイクロ秒）つきの出来事の記録
+type Log = Arc<Mutex<Vec<(u128, String)>>>;
+
+fn brief(change: &VaultChange) -> String {
+    let origin = |o: &ChangeOrigin| match o {
+        ChangeOrigin::App => "app",
+        ChangeOrigin::External => "external",
+    };
+    match change {
+        VaultChange::Created {
+            path, origin: o, ..
+        } => format!("created({}) {}", origin(o), path.0),
+        VaultChange::Modified {
+            path,
+            fingerprint,
+            origin: o,
+            ..
+        } => format!(
+            "modified({}) {} sha={}",
+            origin(o),
+            path.0,
+            &fingerprint.sha256[..8]
+        ),
+        VaultChange::Removed {
+            path, origin: o, ..
+        } => format!("removed({}) {}", origin(o), path.0),
+        VaultChange::Renamed {
+            from,
+            to,
+            origin: o,
+            ..
+        } => format!("renamed({}) {} -> {}", origin(o), from.0, to.0),
+    }
+}
+
+/// 届いたイベントを時刻つきで記録し、索引の代わりにノートを読む（[`IndexLike`]）
+struct TimedSink {
+    inner: IndexLike,
+    log: Log,
+    t0: Instant,
+}
+
+impl TimedSink {
+    fn note(&self, text: String) {
+        lock(&self.log).push((self.t0.elapsed().as_micros(), text));
+    }
+}
+
+impl EventSink for TimedSink {
+    fn changed(&self, payload: VaultChangedPayload) {
+        self.changed_and_read(payload);
+    }
+
+    fn rescan(&self, payload: VaultRescanPayload) {
+        self.note(match &payload {
+            VaultRescanPayload::Started { reason, .. } => format!("再走査 started {reason:?}"),
+            VaultRescanPayload::Finished { entries, .. } => {
+                format!("再走査 finished（{} 件）", entries.len())
+            }
+        });
+        self.inner.rescan(payload);
+    }
+
+    fn changed_and_read(&self, payload: VaultChangedPayload) -> Vec<(VaultPath, Fingerprint)> {
+        let list: Vec<String> = payload.changes.iter().map(brief).collect();
+        if list.len() <= 8 {
+            self.note(format!("通知 [{}]", list.join(", ")));
+        } else {
+            self.note(format!("通知 [{} 件]", list.len()));
+        }
+        self.inner.changed_and_read(payload)
+    }
+}
+
+/// 本物の監視つきで開いた Vault と、記録
+struct Rig {
+    // 落とす順：監視 → もう 1 つの読み取り → フォルダ
+    watchers: Watchers,
+    _tap: Option<backend::Backend>,
+    vault: Arc<Vault>,
+    recorder: Recorder,
+    entries: Vec<FileEntry>,
+    log: Log,
+    t0: Instant,
+    /// 操作を始めた時点（記録の何番目からを書き出すか、届いたイベントの何番目からを見るか）
+    act_log: usize,
+    act_event: usize,
+    act_at: u128,
+    sb: Sandbox,
+}
+
+impl Rig {
+    fn open(sb: Sandbox) -> Rig {
+        Rig::open_with(sb, Options::default(), true)
+    }
+
+    /// `open_vault` と同じ順で開く：監視を始めてから走査し、走査の結果を監視に渡す
+    fn open_with(sb: Sandbox, options: Options, tap: bool) -> Rig {
+        let vault = sb.vault();
+        let recorder = Recorder::default();
+        let log = Log::default();
+        let t0 = Instant::now();
+        let sink = TimedSink {
+            inner: IndexLike {
+                recorder: recorder.clone(),
+                vault: Arc::clone(&vault),
+            },
+            log: Arc::clone(&log),
+            t0,
+        };
+        let session =
+            WatchSession::start_with(Arc::clone(&vault), Box::new(sink), options).unwrap();
+        let tap = tap.then(|| {
+            let (tx, rx) = mpsc::channel();
+            let backend = backend::Backend::start(vault.root(), tx, Options::default()).unwrap();
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let Msg::Raw(raw) = msg else { continue };
+                    let text = match raw {
+                        Raw::Changes(list) => {
+                            let items: Vec<String> = list
+                                .iter()
+                                .map(|c| format!("{:?} {}", c.action, c.rel))
+                                .collect();
+                            format!("記録 [{}]", items.join(", "))
+                        }
+                        Raw::Overflow => "記録 あふれ".to_string(),
+                        Raw::Error(message) => format!("記録 エラー {message}"),
+                    };
+                    lock(&log).push((t0.elapsed().as_micros(), text));
+                }
+            });
+            backend
+        });
+        let entries = vault.scan().unwrap().entries;
+        session.prepare(&entries);
+        let watchers = Watchers::default();
+        watchers.switch(Some(session), &entries);
+        Rig {
+            watchers,
+            _tap: tap,
+            vault,
+            recorder,
+            entries,
+            log,
+            t0,
+            act_log: 0,
+            act_event: 0,
+            act_at: 0,
+            sb,
+        }
+    }
+
+    fn mark(&self, text: &str) {
+        lock(&self.log).push((self.t0.elapsed().as_micros(), format!("操作 {text}")));
+    }
+
+    /// ここから後を、試行の記録として書き出す
+    fn act(&mut self) {
+        self.act_log = lock(&self.log).len();
+        self.act_event = self.recorder.count();
+        self.act_at = self.t0.elapsed().as_micros();
+    }
+
+    /// 監視が落ち着くまで待つ（イベントが 600 ミリ秒届かず、再走査中でもない）
+    fn idle(&self) {
+        loop {
+            self.recorder.settle(Duration::from_millis(600));
+            if !self.watchers.is_rescanning() {
+                return;
+            }
+            assert!(
+                wait_until(Duration::from_secs(120), || !self.watchers.is_rescanning()),
+                "再走査が終わらない"
+            );
+        }
+    }
+
+    /// 画面の一覧（届いたイベントを当てはめたもの）が、ディスクの一覧と同じか
+    fn list_matches(&self) -> bool {
+        Model::replay(&self.entries, &self.recorder) == actual(&self.vault)
+    }
+
+    /// 操作を始めた後に届いた変更
+    fn changes(&self) -> Vec<VaultChange> {
+        self.recorder
+            .events()
+            .into_iter()
+            .skip(self.act_event)
+            .filter_map(|e| match e {
+                Event::Changed(list) => Some(list),
+                Event::Rescan(_) => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn has_renamed(&self, from: &str, to: &str) -> bool {
+        self.changes().iter().any(|c| {
+            matches!(c, VaultChange::Renamed { from: f, to: t, .. } if f.0 == from && t.0 == to)
+        })
+    }
+
+    /// 操作を始めた後に、ディスクの `rel` と同じ内容の `modified` か `created` 以外の知らせが届いたか。
+    /// 見るのは `modified` の指紋だけである（パスは、名前を変える前でも後でもよい）
+    fn has_modified_as_on_disk(&self, rel: &str) -> bool {
+        let disk = disk_fp(&self.sb, rel);
+        self.changes().iter().any(|c| {
+            matches!(c, VaultChange::Modified { fingerprint, .. }
+                if fingerprint.sha256 == disk.sha256 && fingerprint.size == disk.size)
+        })
+    }
+
+    /// 写しとディスクの違い。落ち着いた後に全体の走査を起こし、その走査が送った一覧の変更を返す
+    /// （`modified` は除く。指紋が未計算のノートは、走査のたびに `modified` を送るからである）。
+    /// 再現の後で写しを調べるためだけに使う
+    fn snapshot_diff(&self) -> Vec<String> {
+        let from = self.recorder.count();
+        let finished = self.recorder.finished();
+        if let Some(Current::Watched(session)) = lock(&self.watchers.0).as_ref() {
+            session.inject(Raw::Overflow);
+        }
+        if !wait_until(Duration::from_secs(60), || {
+            self.recorder.finished() > finished
+        }) {
+            return vec!["（走査が終わらなかった）".to_string()];
+        }
+        self.recorder
+            .events()
+            .into_iter()
+            .skip(from)
+            .filter_map(|e| match e {
+                Event::Changed(list) => Some(list),
+                Event::Rescan(_) => None,
+            })
+            .flatten()
+            .filter(|c| !matches!(c, VaultChange::Modified { .. }))
+            .map(|c| brief(&c))
+            .collect()
+    }
+
+    /// 操作を始めてからの記録（時刻は操作を始めた時からのミリ秒）
+    fn dump(&self, keep: impl Fn(&str) -> bool) -> String {
+        let mut lines: Vec<(u128, String)> = lock(&self.log)
+            .iter()
+            .skip(self.act_log)
+            .filter(|(_, text)| keep(text))
+            .cloned()
+            .collect();
+        lines.sort_by_key(|(at, _)| *at);
+        lines
+            .into_iter()
+            .map(|(at, text)| {
+                let ms = at.saturating_sub(self.act_at) as f64 / 1000.0;
+                format!("    +{ms:8.1} ms  {text}\n")
+            })
+            .collect()
+    }
+
+    /// Vault の外へ移す（監視に届く記録は、移したものの削除 1 件だけになる）
+    fn move_out(&self, rel: &str, name: &str) {
+        fs::rename(self.sb.path(rel), self.sb.base.join("outside").join(name)).unwrap();
+    }
+
+    /// Vault の外から移し入れる（届く記録は、移したものの追加 1 件だけになる）
+    fn move_in(&self, name: &str, rel: &str) {
+        fs::rename(self.sb.base.join("outside").join(name), self.sb.path(rel)).unwrap();
+    }
+
+    /// アプリの名前変更（`rename_entry` のコマンドと同じ関数。リンクは書き換えない）
+    fn app_rename(&self, from: &str, to: &str) -> String {
+        let args = RenameEntryArgs {
+            from: vp(from),
+            to: vp(to),
+            update_links: false,
+            open_notes: Vec::new(),
+        };
+        let result = rename_entry_watched(&self.vault, &args, &self.watchers);
+        let text = match &result {
+            Ok(_) => "成功".to_string(),
+            Err(err) => format!("失敗 {err:?}"),
+        };
+        self.mark(&format!("アプリの名前変更 {from} -> {to}：{text}"));
+        text
+    }
+
+    /// コマンドと同じく、実体の綴りで書き換え中の印を付ける
+    fn app_begin(&self, rel: &str) -> Option<Operation> {
+        let path = vp(rel);
+        let rel = self
+            .vault
+            .resolve(&path, PathUse::Access)
+            .map_or(path, |r| r.rel);
+        self.watchers.begin(&self.vault, &[rel])
+    }
+
+    /// アプリのフォルダの作成（`create_folder` のコマンドと同じ手順）
+    fn app_create_folder(&self, rel: &str) {
+        let op = self.app_begin(rel);
+        let result = create_folder_watched(&self.vault, &vp(rel), op);
+        self.mark(&format!("アプリのフォルダの作成 {rel}：{result:?}"));
+    }
+
+    /// アプリの保存（`save_note` のコマンドと同じ手順）
+    fn app_save(&self, rel: &str, text: &str, expected: Option<Fingerprint>) {
+        let args = SaveNoteArgs {
+            path: vp(rel),
+            text: text.to_string(),
+            bom: false,
+            expected,
+        };
+        let op = self.app_begin(rel);
+        let result = save_note_watched(&self.vault, &args, op, &crate::index::Indexes::default());
+        let text = match &result {
+            Ok(SaveOutcome::Saved { .. }) => "保存した".to_string(),
+            Ok(_) => "保存しなかった（競合など）".to_string(),
+            Err(err) => format!("失敗 {err:?}"),
+        };
+        self.mark(&format!("アプリの保存 {rel}：{text}"));
+    }
+}
+
+fn sleep_us(us: u64) {
+    if us > 0 {
+        std::thread::sleep(Duration::from_micros(us));
+    }
+}
+
+fn env_number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// 1 回の試行の条件
+struct Trial {
+    /// まとめて数える単位（遅れの表示）
+    label: String,
+    delay_us: u64,
+}
+
+/// 1 回の試行の結果
+struct Outcome {
+    hit: bool,
+    /// 起きたことの要点（一覧の違い、写しの違いなど）
+    note: String,
+    log: String,
+}
+
+/// 決めた遅れを、合わせて `WX1F_N` 回（既定 200 回）になるように順に並べる
+fn spread(delays_ms: &[u64]) -> Vec<Trial> {
+    let total = env_number("WX1F_N", 200);
+    (0..total)
+        .map(|i| {
+            let ms = delays_ms[i % delays_ms.len()];
+            Trial {
+                label: format!("{ms} ms"),
+                delay_us: ms * 1000,
+            }
+        })
+        .collect()
+}
+
+/// `from_us` から `to_us` までを等しい間隔で `WX1F_N` 回に分ける（まとめの境目に当てる形のため）
+fn sweep(from_us: u64, to_us: u64) -> Vec<Trial> {
+    let total = env_number("WX1F_N", 200) as u64;
+    (0..total)
+        .map(|i| Trial {
+            label: format!("{}〜{} ms", from_us / 1000, to_us / 1000),
+            delay_us: from_us + (to_us - from_us) * i / total.max(1),
+        })
+        .collect()
+}
+
+/// 試行を並べて流し、遅れごとの回数と、起きた回・起きなかった回の記録を 1 つずつ書き出す
+fn run_trials(
+    name: &str,
+    trials: Vec<Trial>,
+    threads: usize,
+    run: impl Fn(&Trial) -> Outcome + Sync,
+) {
+    let started = Instant::now();
+    let limit = started + Duration::from_secs(600);
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= trials.len() || Instant::now() >= limit {
+                    break;
+                }
+                let outcome = run(&trials[i]);
+                lock(&results).push((i, outcome));
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.sort_by_key(|(i, _)| *i);
+    let mut labels: Vec<String> = Vec::new();
+    for (i, _) in &results {
+        if !labels.contains(&trials[*i].label) {
+            labels.push(trials[*i].label.clone());
+        }
+    }
+    println!("\n## {name}");
+    let (mut all, mut all_hits) = (0, 0);
+    for label in &labels {
+        let of_label: Vec<&(usize, Outcome)> = results
+            .iter()
+            .filter(|(i, _)| trials[*i].label == *label)
+            .collect();
+        let hits = of_label.iter().filter(|(_, o)| o.hit).count();
+        all += of_label.len();
+        all_hits += hits;
+        println!("遅れ {label}: {hits}/{} 回", of_label.len());
+    }
+    println!(
+        "合計: {all_hits}/{all} 回（{:.0} 秒、{threads} スレッド）",
+        started.elapsed().as_secs_f64()
+    );
+    let hit_delays: Vec<String> = results
+        .iter()
+        .filter(|(_, o)| o.hit)
+        .map(|(i, _)| format!("{:.1}", trials[*i].delay_us as f64 / 1000.0))
+        .collect();
+    if !hit_delays.is_empty() && labels.len() == 1 {
+        println!("起きた回の遅れ（ms）: {}", hit_delays.join(" "));
+    }
+    for label in &labels {
+        if let Some((i, o)) = results
+            .iter()
+            .find(|(i, o)| o.hit && trials[*i].label == *label)
+        {
+            println!(
+                "起きた回の例（遅れ {:.1} ms）: {}\n{}",
+                trials[*i].delay_us as f64 / 1000.0,
+                o.note,
+                o.log
+            );
+        }
+    }
+    if let Some((i, o)) = results.iter().find(|(_, o)| !o.hit) {
+        println!(
+            "起きなかった回の例（遅れ {:.1} ms）: {}\n{}",
+            trials[*i].delay_us as f64 / 1000.0,
+            o.note,
+            o.log
+        );
+    }
+}
+
+fn threads() -> usize {
+    env_number("WX1F_THREADS", 4)
+}
+
+fn all(_: &str) -> bool {
+    true
+}
+
+/// 一覧の違いで決める試行の終わり方
+fn finish_by_list(rig: &Rig) -> Outcome {
+    rig.idle();
+    let hit = !rig.list_matches();
+    let note = if hit {
+        format!(
+            "一覧がディスクと違う。写しとディスクの違い（走査が直したもの）: {:?}",
+            rig.snapshot_diff()
+        )
+    } else {
+        "一覧はディスクと同じ".to_string()
+    };
+    Outcome {
+        hit,
+        note,
+        log: rig.dump(all),
+    }
+}
+
+// ───────────── 外部の操作だけの形 ─────────────
+
+/// 形 5：フォルダを Vault の外へ移し、同じ名前の別のフォルダを外から移し入れる
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_swap_folder_with_another_of_the_same_name() {
+    run_trials(
+        "形 5：フォルダが同じ名前の別のフォルダに入れ替わる（外部の操作だけ）",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("P/old.md", "old");
+            fs::create_dir_all(sb.base.join("outside/incoming")).unwrap();
+            fs::write(sb.base.join("outside/incoming/new.md"), "new").unwrap();
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：P を Vault の外へ移す");
+            rig.move_out("P", "old-P");
+            sleep_us(trial.delay_us);
+            rig.mark("外部：別のフォルダを P として移し入れる");
+            rig.move_in("incoming", "P");
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// 名前変更が `removed` と `created` に分かれたかで決める試行の終わり方
+fn finish_by_rename(rig: &Rig, from: &str, to: &str) -> Outcome {
+    rig.idle();
+    let hit = !rig.has_renamed(from, to);
+    let list = if rig.list_matches() {
+        "一覧はディスクと同じ"
+    } else {
+        "一覧もディスクと違う"
+    };
+    let note = if hit {
+        format!("renamed {from} -> {to} が届かない。{list}")
+    } else {
+        format!("renamed {from} -> {to} が届いた。{list}")
+    };
+    Outcome {
+        hit,
+        note,
+        log: rig.dump(all),
+    }
+}
+
+/// ノートを書き換えた直後に、そのノートの名前を変える
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_edit_then_rename_note() {
+    run_trials(
+        "組を前の処理が崩す：ノートを書き換えた直後に名前を変える（外部の操作だけ）",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("a.md", "v0");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：a.md を書き換える");
+            rig.sb.write("a.md", "v1-external-edit");
+            sleep_us(trial.delay_us);
+            rig.mark("外部：a.md -> b.md");
+            fs::rename(rig.sb.path("a.md"), rig.sb.path("b.md")).unwrap();
+            finish_by_rename(&rig, "a.md", "b.md")
+        },
+    );
+}
+
+/// フォルダの名前を変えた直後に、その中のノートの名前を変える
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_rename_folder_then_child() {
+    run_trials(
+        "組を前の処理が崩す：フォルダの名前を変えた直後に中のノートの名前を変える（外部の操作だけ）",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "a");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D -> E");
+            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.mark("外部：E/a.md -> E/f.md");
+            fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+            finish_by_rename(&rig, "E/a.md", "E/f.md")
+        },
+    );
+}
+
+/// フォルダの中のノートを書き換えた直後に、フォルダの名前を変える
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_edit_child_then_rename_folder() {
+    run_trials(
+        "組を前の処理が崩す：中のノートを書き換えた直後にフォルダの名前を変える（外部の操作だけ）",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/x.md", "v0");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D/x.md を書き換える");
+            rig.sb.write("D/x.md", "v1-external-edit");
+            sleep_us(trial.delay_us);
+            rig.mark("外部：D -> E");
+            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            finish_by_rename(&rig, "D", "E")
+        },
+    );
+}
+
+/// 組の境目：別のファイルの書き換えでまとめを始め、まとめの時刻（200 ミリ秒）の前後に名前を変える
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_rename_at_the_batch_boundary() {
+    run_trials(
+        "組の境目：まとめの時刻の前後に名前を変える（外部の操作だけ）",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("a.md", "a");
+            sb.write("t.md", "t");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：t.md を書き換える（まとめが始まる）");
+            rig.sb.write("t.md", "t-edited");
+            sleep_us(trial.delay_us);
+            rig.mark("外部：a.md -> b.md");
+            fs::rename(rig.sb.path("a.md"), rig.sb.path("b.md")).unwrap();
+            finish_by_rename(&rig, "a.md", "b.md")
+        },
+    );
+}
+
+// ───────────── アプリの操作が関わる形 ─────────────
+
+/// ファイルを外部で 1 回書き換え、`modified` が届くのを待つ（写しの指紋を計算済みにする）
+fn warm(rig: &Rig, rel: &str) {
+    rig.sb.write(rel, "v0-warm");
+    assert!(
+        wait_until(LONG, || rig.recorder.changes().iter().any(
+            |c| matches!(c, VaultChange::Modified { path, .. } if path.0 == rel)
+        )),
+        "準備の書き換えが届かない"
+    );
+    rig.idle();
+}
+
+/// 形 3・形 1c・添付：外部の書き換えの後、照合の前に、アプリがそのファイルの名前を変える
+fn edit_then_app_rename(trial: &Trial, ext: &str, case_change: bool) -> Outcome {
+    let sb = Sandbox::new();
+    let (n, upper, m) = (format!("n.{ext}"), format!("N.{ext}"), format!("m.{ext}"));
+    sb.write(&n, "v0");
+    let mut rig = Rig::open(sb);
+    warm(&rig, &n);
+    rig.act();
+    let current = if case_change {
+        rig.mark("外部：綴りだけを変える");
+        fs::rename(rig.sb.path(&n), rig.sb.path(&upper)).unwrap();
+        upper
+    } else {
+        n
+    };
+    rig.mark("外部：書き換える");
+    rig.sb.write(&current, "v1-external-edit");
+    sleep_us(trial.delay_us);
+    let result = rig.app_rename(&current, &m);
+    rig.idle();
+    if result != "成功" {
+        return Outcome {
+            hit: false,
+            note: format!("アプリの名前変更が{result}"),
+            log: rig.dump(all),
+        };
+    }
+    let hit = !rig.has_modified_as_on_disk(&m);
+    let list = if rig.list_matches() {
+        "一覧はディスクと同じ"
+    } else {
+        "一覧もディスクと違う"
+    };
+    let note = if hit {
+        format!("外部の書き換えの modified が届かない。{list}")
+    } else {
+        format!("外部の書き換えの modified が届いた。{list}")
+    };
+    Outcome {
+        hit,
+        note,
+        log: rig.dump(all),
+    }
+}
+
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_external_edit_then_app_rename() {
+    run_trials(
+        "形 3：外部の書き換えの後、照合の前にアプリがノートの名前を変える",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| edit_then_app_rename(trial, "md", false),
+    );
+}
+
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_external_case_change_and_edit_then_app_rename() {
+    run_trials(
+        "形 1c：外部が綴りを変えて書き換えたノートを、照合の前にアプリが名前変更する",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| edit_then_app_rename(trial, "md", true),
+    );
+}
+
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_external_edit_then_app_rename_of_an_attachment() {
+    run_trials(
+        "添付の名前変更の前の書き換え：外部の書き換えの後、照合の前にアプリが添付の名前を変える",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| edit_then_app_rename(trial, "png", false),
+    );
+}
+
+/// 指紋が未計算のノートを、外部が大きさと更新日時を保って書き換えた直後に、アプリが名前を変える。更新日時と大きさでは
+/// 違いが分からないので、旧名の記録が、アプリの操作の終わりより先に処理役へ届いているかで決まる
+#[test]
+#[ignore = "WX3：本物の監視で再現を試す"]
+fn repro_external_edit_keeping_time_of_an_uncomputed_note_then_app_rename() {
+    run_trials(
+        "未計算のノートを、外部が大きさと更新日時を保って書き換えた直後に、アプリが名前を変える",
+        spread(&[0]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("n.md", "aaaa");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：大きさと更新日時を保って書き換える");
+            rewrite_keeping_time(&rig.sb, "n.md", "bbbb");
+            sleep_us(trial.delay_us);
+            let result = rig.app_rename("n.md", "m.md");
+            rig.idle();
+            let hit = result == "成功" && !rig.has_modified_as_on_disk("m.md");
+            Outcome {
+                hit,
+                note: format!("アプリの名前変更：{result}"),
+                log: rig.dump(all),
+            }
+        },
+    );
+}
+
+/// 形 1a：外部で消えたフォルダの名前へ、アプリがノートを動かす
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_app_move_onto_the_name_of_a_removed_folder() {
+    run_trials(
+        "形 1a：外部で消えたフォルダの名前へ、照合の前にアプリがノートを動かす",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("P.md/x.md", "x");
+            sb.write("q.md", "q");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：フォルダ P.md を Vault の外へ移す");
+            rig.move_out("P.md", "old-P");
+            sleep_us(trial.delay_us);
+            rig.app_rename("q.md", "P.md");
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// 形 1b：外部で消えたフォルダと同じ名前で、アプリがフォルダを作る
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_app_create_folder_with_the_name_of_a_removed_folder() {
+    run_trials(
+        "形 1b：外部で消えたフォルダと同じ名前で、照合の前にアプリがフォルダを作る",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("P/x.md", "x");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：フォルダ P を Vault の外へ移す");
+            rig.move_out("P", "old-P");
+            sleep_us(trial.delay_us);
+            rig.app_create_folder("P");
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// 新しいファイルを作る保存：外部で消えたフォルダと同じ名前で、アプリがノートを保存する
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_app_save_new_note_with_the_name_of_a_removed_folder() {
+    run_trials(
+        "新しいファイルを作る保存：外部で消えたフォルダと同じ名前で、照合の前にアプリが保存する",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("P.md/x.md", "x");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：フォルダ P.md を Vault の外へ移す");
+            rig.move_out("P.md", "old-P");
+            sleep_us(trial.delay_us);
+            rig.app_save("P.md", "new note", None);
+            // 保存は `vault-changed` を送らない（画面が自分で一覧に足す）ので、届いたイベントの一覧では
+            // 決められない。写しとディスクの違いで決める
+            rig.idle();
+            let diff = rig.snapshot_diff();
+            Outcome {
+                hit: !diff.is_empty(),
+                note: format!("写しとディスクの違い（走査が直したもの）: {diff:?}"),
+                log: rig.dump(all),
+            }
+        },
+    );
+}
+
+/// 形 2：外部の名前変更と書き換えの照合の時刻に、アプリが旧名のノートを保存しようとする
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_app_save_of_the_old_name_at_the_batch_time() {
+    run_trials(
+        "形 2：外部の名前変更の照合の時刻に、アプリが旧名のノートを保存しようとする",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("a.md", "v0");
+            let mut rig = Rig::open(sb);
+            let expected = disk_fp(&rig.sb, "a.md");
+            rig.act();
+            rig.mark("外部：a.md -> b.md");
+            fs::rename(rig.sb.path("a.md"), rig.sb.path("b.md")).unwrap();
+            rig.mark("外部：b.md を書き換える");
+            rig.sb.write("b.md", "v1-external-edit");
+            sleep_us(trial.delay_us);
+            rig.app_save("a.md", "typed in the tab", Some(expected));
+            finish_by_rename(&rig, "a.md", "b.md")
+        },
+    );
+}
+
+/// 移動の途中の置き換え：アプリの名前変更とほぼ同時に、外部がそのノートを別のファイルで置き換える
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_external_replace_during_app_rename() {
+    run_trials(
+        "移動の途中の置き換えの作成日時：アプリの名前変更とほぼ同時に、外部がノートを置き換える",
+        sweep(0, 3_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("n.md", "v0");
+            fs::write(sb.base.join("outside/replacement.md"), "v1-replaced").unwrap();
+            let mut rig = Rig::open(sb);
+            warm(&rig, "n.md");
+            rig.act();
+            let delay = trial.delay_us;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    sleep_us(delay);
+                    rig.mark("外部：n.md を別のファイルで置き換える");
+                    let _ = fs::rename(
+                        rig.sb.base.join("outside/replacement.md"),
+                        rig.sb.path("n.md"),
+                    );
+                });
+                sleep_us(1_500);
+                rig.app_rename("n.md", "m.md");
+            });
+            rig.idle();
+            // 同じパスに、同じ指紋の modified が 2 回以上届いたか
+            let mut seen: Vec<(String, String)> = Vec::new();
+            let mut twice = false;
+            for change in rig.changes() {
+                if let VaultChange::Modified {
+                    path, fingerprint, ..
+                } = change
+                {
+                    let item = (path.0, fingerprint.sha256);
+                    twice |= seen.contains(&item);
+                    seen.push(item);
+                }
+            }
+            let list = if rig.list_matches() {
+                "一覧はディスクと同じ"
+            } else {
+                "一覧がディスクと違う"
+            };
+            Outcome {
+                hit: twice || !rig.list_matches(),
+                note: format!("同じ指紋の modified が重なったか：{twice}。{list}"),
+                log: rig.dump(all),
+            }
+        },
+    );
+}
+
+// ───────────── あふれと、読めないフォルダ ─────────────
+
+/// 読み取りの設定が製品の既定のままで、大量の作成であふれが起きるか（再走査が始まった回数を数える）
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_overflow_with_default_options() {
+    let rounds = env_number("WX1F_STORMS", 5);
+    println!("\n## あふれ：製品の既定の設定で、4 本のスレッドが 3 秒間ファイルを作り続ける");
+    for round in 0..rounds {
+        let sb = Sandbox::new();
+        let rig = Rig::open_with(sb, Options::default(), false);
+        let stop = AtomicBool::new(false);
+        let made = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let (rig, stop, made) = (&rig, &stop, &made);
+                scope.spawn(move || {
+                    let dir = rig.sb.path(&format!("copied/t{t}"));
+                    fs::create_dir_all(&dir).unwrap();
+                    let mut i = 0;
+                    while !stop.load(Ordering::SeqCst) {
+                        fs::write(
+                            dir.join(format!("copied-file-with-long-name-{i:06}.md")),
+                            "x",
+                        )
+                        .unwrap();
+                        i += 1;
+                    }
+                    made.fetch_add(i, Ordering::SeqCst);
+                });
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            stop.store(true, Ordering::SeqCst);
+        });
+        // 作成の照合には時間がかかる。イベントが途切れても終わりとはみなさず、一覧が合うまで待つ
+        let waited = Instant::now();
+        let matched = wait_until(Duration::from_secs(180), || {
+            std::thread::sleep(Duration::from_millis(500));
+            !rig.watchers.is_rescanning() && rig.list_matches()
+        });
+        let waited = waited.elapsed().as_secs_f64();
+        let started = lock(&rig.log)
+            .iter()
+            .filter(|(_, text)| text.starts_with("再走査 started"))
+            .count();
+        println!(
+            "{} 回目：作ったファイル {} 個、再走査 {} 回、書き込みの後 {waited:.0} 秒で一覧がディスクと{}",
+            round + 1,
+            made.load(Ordering::SeqCst),
+            started,
+            if matched { "同じになった" } else { "同じにならない" }
+        );
+    }
+}
+
+/// 形 4 の仲間：あふれが続く間に、フォルダを共有なしで開いて読めなくし、途中で放す。
+/// 書き込みが終わった後に、再走査が終わるかを見る
+fn storm_with_held_folder(options: Options, pace_us: u64) -> Outcome {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    let sb = Sandbox::new();
+    for i in 0..5 {
+        sb.write(&format!("held/k{i}.md"), "keep");
+    }
+    let mut rig = Rig::open_with(sb, options, false);
+    rig.act();
+    let stop = AtomicBool::new(false);
+    let made = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (rig, stop, made) = (&rig, &stop, &made);
+        scope.spawn(move || {
+            let mut i = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let dir = rig.sb.path(&format!("copied/d{}", i / 500));
+                if i % 500 == 0 {
+                    fs::create_dir_all(&dir).unwrap();
+                }
+                fs::write(
+                    dir.join(format!("copied-file-with-long-name-{i:06}.md")),
+                    "x",
+                )
+                .unwrap();
+                i += 1;
+                sleep_us(pace_us);
+            }
+            made.store(i, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        rig.mark("外部：フォルダ held を共有なしで開く（中身を読めなくする）");
+        let held = fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(rig.sb.path("held"))
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        drop(held);
+        rig.mark("外部：フォルダ held を放す");
+        std::thread::sleep(Duration::from_secs(9));
+        stop.store(true, Ordering::SeqCst);
+    });
+    rig.mark("外部：書き込みを終える");
+    let done = wait_until(Duration::from_secs(45), || {
+        std::thread::sleep(Duration::from_millis(500));
+        !rig.watchers.is_rescanning()
+    });
+    let count = |head: &str| {
+        lock(&rig.log)
+            .iter()
+            .filter(|(_, text)| text.starts_with(head))
+            .count()
+    };
+    let note = format!(
+        "作ったファイル {} 個、started {} 回、finished {} 回、書き込みの後 45 秒で再走査が{}",
+        made.load(Ordering::SeqCst),
+        count("再走査 started"),
+        count("再走査 finished"),
+        if done {
+            "終わった"
+        } else {
+            "終わらない"
+        }
+    );
+    Outcome {
+        hit: !done,
+        note,
+        log: rig.dump(|text| !text.starts_with("通知")),
+    }
+}
+
+/// 読み取りの設定は製品の既定のまま
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_storm_default_buffer() {
+    let trials = (0..env_number("WX1F_STORMS", 5))
+        .map(|_| Trial {
+            label: "既定のバッファ（64 KiB）".into(),
+            delay_us: 0,
+        })
+        .collect();
+    run_trials(
+        "形 4 の仲間：書き込みが続く間に、読めないフォルダが読めるようになる（製品の既定の設定）",
+        trials,
+        1,
+        |_| storm_with_held_folder(Options::default(), 0),
+    );
+}
+
+/// 読み取りのバッファを 1 KiB にし、1 回読むごとに 30 ミリ秒待たせて、あふれを続けて起こす。
+/// 設定を変えているので、本物の再現には数えない
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_storm_small_buffer() {
+    let trials = (0..env_number("WX1F_STORMS", 5))
+        .map(|_| Trial {
+            label: "バッファ 1 KiB、読み取りごとに 30 ms 待つ".into(),
+            delay_us: 0,
+        })
+        .collect();
+    run_trials(
+        "形 4 の仲間：あふれが続く間に、読めないフォルダが読めるようになる（読み取りの設定を変えた）",
+        trials,
+        1,
+        |_| {
+            let options = Options {
+                buffer_bytes: 1024,
+                read_delay: Duration::from_millis(30),
+                ..Options::default()
+            };
+            storm_with_held_folder(options, 3_000)
+        },
+    );
+}
+
+// ───────────── 短い名前 ─────────────
+
+/// ファイルの短い名前（8.3 形式）。求められなければ空
+fn short_name(path: &std::path::Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` は 0 で終わり、`buf` の長さを渡している
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    full.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 短い名前（8.3 形式）のパスで、外部がノートを消すか、名前を変えるか、Vault の外へ移す
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_operations_through_a_short_name() {
+    let total = env_number("WX1F_N", 200);
+    let kinds = ["消す", "名前を変える", "Vault の外へ移す", "書き換える"];
+    let trials = (0..total)
+        .map(|i| Trial {
+            label: kinds[i % kinds.len()].to_string(),
+            delay_us: 0,
+        })
+        .collect();
+    run_trials(
+        "短い名前：短い名前のパスで、外部がノートを操作する",
+        trials,
+        threads(),
+        |trial| {
+            let long = "long name of a note.md";
+            let sb = Sandbox::new();
+            sb.write(long, "v0");
+            let mut rig = Rig::open(sb);
+            let short = short_name(&rig.sb.path(long));
+            if short.is_empty() || short.eq_ignore_ascii_case(long) {
+                return Outcome {
+                    hit: false,
+                    note: "このドライブでは短い名前が作られない。試せない".into(),
+                    log: String::new(),
+                };
+            }
+            rig.act();
+            rig.mark(&format!("外部：短い名前 {short} のパスで{}", trial.label));
+            let via = rig.sb.path(&short);
+            match trial.label.as_str() {
+                "消す" => fs::remove_file(via).unwrap(),
+                "名前を変える" => fs::rename(via, rig.sb.path("renamed.md")).unwrap(),
+                "Vault の外へ移す" => {
+                    fs::rename(via, rig.sb.base.join("outside/moved.md")).unwrap()
+                }
+                _ => fs::write(via, "v1-through-the-short-name").unwrap(),
+            }
+            if trial.label == "書き換える" {
+                rig.idle();
+                let hit = !rig.has_modified_as_on_disk(long);
+                return Outcome {
+                    hit,
+                    note: format!("書き換えの modified が届いたか：{}", !hit),
+                    log: rig.dump(all),
+                };
+            }
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// フォルダの中のノートを外部が書き換えた後、照合の前に、アプリがフォルダの名前を変える
+#[test]
+#[ignore = "WX1F：本物の監視で再現を試す"]
+fn repro_external_edit_of_a_child_then_app_rename_of_the_folder() {
+    run_trials(
+        "フォルダを移したときの中のノート：外部の書き換えの後、照合の前にアプリがフォルダの名前を変える",
+        spread(&[0, 50, 150, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/x.md", "v0");
+            let mut rig = Rig::open(sb);
+            warm(&rig, "D/x.md");
+            rig.act();
+            rig.mark("外部：D/x.md を書き換える");
+            rig.sb.write("D/x.md", "v1-external-edit");
+            sleep_us(trial.delay_us);
+            let result = rig.app_rename("D", "E");
+            rig.idle();
+            let hit = result == "成功" && !rig.has_modified_as_on_disk("E/x.md");
+            let list = if rig.list_matches() {
+                "一覧はディスクと同じ"
+            } else {
+                "一覧がディスクと違う"
+            };
+            Outcome {
+                hit: hit || !rig.list_matches(),
+                note: format!("名前変更は{result}。外部の書き換えの modified が届いたか：{}。{list}", !hit),
+                log: rig.dump(all),
+            }
+        },
+    );
+}
