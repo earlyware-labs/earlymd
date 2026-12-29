@@ -3834,6 +3834,36 @@ fn queue_retry_moves_to_the_slow_interval_after_the_limit() {
     assert!(d.worker.stale_at.is_some());
 }
 
+/// 待ちの長さと回数は、設計書 8.5.1 に書いた値である（ほかの試験は定数を使うので、値そのものはここで固める）
+#[test]
+fn queue_waits_have_the_documented_values() {
+    assert_eq!(BATCH, Duration::from_millis(200));
+    assert_eq!(MAX_RETRIES, 25);
+    assert_eq!(STALE_INTERVAL, Duration::from_secs(5));
+    assert_eq!(MAX_BACKOFF, Duration::from_secs(30));
+    let sb = Sandbox::new();
+    let d = Driven::new(&sb);
+    assert_eq!(d.worker.window, Duration::from_millis(200));
+    assert_eq!(d.worker.rescan_delay, Duration::from_secs(1));
+}
+
+/// 部分木の照合をはさんだ同じパスの単独の照合は、まとめずにもう一度行う
+#[test]
+fn queue_same_path_is_reconciled_again_after_a_tree() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let reads = log_reads(&d);
+    d.worker.apply_ops(vec![
+        Op::Path("a.md".into()),
+        Op::Tree("b".into()),
+        Op::Path("a.md".into()),
+    ]);
+    assert_eq!(
+        *lock(&reads),
+        ["Reconcile a.md", "Reconcile b", "Reconcile a.md"]
+    );
+}
+
 /// ゆっくりの調べ直しの時刻は、最初の 1 件で決まる。後から入ったものは時刻を延ばさない
 #[test]
 fn queue_slow_interval_starts_with_the_first_stale_op() {
@@ -4244,6 +4274,43 @@ fn queue_order_after_a_full_scan() {
     assert_eq!(d.recorder.finished(), 1);
 }
 
+/// 走査の間に記録が届いたパスの部分木は、受信済みの記録、まとめの処理、対を待つ旧名の順に並べ、同じキーは
+/// 最初の綴りの 1 つにまとめる。対を待つ旧名の単独の照合は、その後になる
+#[test]
+fn queue_touched_paths_after_a_full_scan_are_merged_by_key() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    // 書き換え中にして、並んだ処理がそのまま後回しで残るようにする
+    let _op = d.begin(&["a.md", "x.md", "y.md", "old.md"]);
+    let tx = d.tx.clone();
+    let mut first = true;
+    d.worker.scan_hook = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            return true;
+        }
+        let _ = tx.send(Msg::Raw(change(Action::Modified, "A.md")));
+        false
+    }));
+    d.send(Raw::Overflow, 0);
+    d.tick(200); // 失敗：1 秒待つ
+    d.send(change(Action::Modified, "a.md"), 500);
+    d.send(renamed_pair("x.md", "y.md"), 500);
+    d.send(change(Action::RenamedOld, "old.md"), 500);
+    d.tick(1200);
+    assert_eq!(
+        ops_text(&d.worker.batch.ops),
+        [
+            r#"Path("a.md")"#,
+            r#"Rename("x.md", "y.md")"#,
+            r#"Tree("A.md")"#,
+            r#"Tree("x.md")"#,
+            r#"Tree("y.md")"#,
+            r#"Tree("old.md")"#,
+            r#"Path("old.md")"#,
+        ]
+    );
+}
+
 /// 走査の結果との照合は、無くなったものを浅い順に、増えたものを走査の順（親が先）に送る。書き換え中の項目は
 /// 単独で、書き換え中の子を持つ無くなったフォルダは部分木で後回しにする
 #[test]
@@ -4316,9 +4383,48 @@ fn queue_unresolved_keys_are_settled_by_their_own_check() {
     d.worker.apply_ops(vec![Op::Path("dir".into())]);
     assert_eq!(left(&d), [tree.clone(), "dir/x.md".into()]);
     d.worker.apply_ops(vec![Op::Path("dir/x.md".into())]);
-    assert_eq!(left(&d), [tree]);
+    assert_eq!(left(&d), std::slice::from_ref(&tree));
     d.worker.apply_ops(vec![Op::Tree("dir".into())]);
     assert!(left(&d).is_empty());
+
+    // 走査でフォルダが無くなったと確かめたときは、項目・配下のキーがすべて解ける
+    let rescan = d.worker.rescan.as_mut().unwrap();
+    rescan.unresolved = ["dir", "dir/x.md", &tree].map(String::from).into();
+    let mut out = Out::default();
+    d.worker.diff(None, vec![], &HashSet::new(), &mut out);
+    assert_eq!(out.changes, [ext_removed("dir", EntryKind::Folder)]);
+    assert!(left(&d).is_empty());
+}
+
+/// フォルダを移したとき、200 ミリ秒ごとに調べ直している途中の配下のキーは、回数も未解決も移さずに消し、移動先の
+/// 部分木を積む
+#[test]
+fn queue_move_forgets_short_interval_retries_and_queues_the_destination() {
+    let sb = Sandbox::new();
+    sb.write("dir/x.md", "x");
+    let mut d = Driven::installed(&sb);
+    d.worker.retries.insert("dir/x.md".into(), 3);
+    d.worker.rescan = Some(Rescan {
+        scanned: true,
+        failures: 0,
+        retry_at: None,
+        unresolved: ["dir/x.md".to_string()].into(),
+    });
+    let op = d.begin(&["dir", "moved"]);
+    fs::rename(sb.path("dir"), sb.path("moved")).unwrap();
+    op.app_changes(
+        vec![renamed(
+            "dir",
+            "moved",
+            EntryKind::Folder,
+            ChangeOrigin::App,
+        )],
+        vec![],
+    );
+    d.pump(0);
+    assert!(d.worker.retries.is_empty());
+    assert!(d.worker.rescan.as_ref().unwrap().unresolved.is_empty());
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Tree("moved")"#]);
 }
 
 /// 親の無い項目が写しにあれば、`finished` の前にその項目を照合し、親を加えてから終える
@@ -4376,6 +4482,30 @@ fn queue_finish_is_sent_at_once_and_queues_the_moved_folder_last() {
         d.recorder.changes(),
         [app, ext_removed("other.md", EntryKind::Note)]
     );
+}
+
+/// 移動の途中でコマンドが見つけた外部の書き換えは、アプリの名前変更の後ろに、同じ 1 回の通知で送る。照合の基準は
+/// 知らせた指紋になるので、同じ書き換えの記録では送り直さない
+#[test]
+fn queue_finish_sends_the_edit_found_while_moving_in_the_same_payload() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "n");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["n.md", "m.md"]);
+    let before = disk_fp(&sb, "n.md");
+    fs::rename(sb.path("n.md"), sb.path("m.md")).unwrap();
+    sb.write("m.md", "移動の途中で外部が書いた");
+    let list = vec![
+        renamed("n.md", "m.md", EntryKind::Note, ChangeOrigin::App),
+        ext_modified(&sb, "m.md"),
+    ];
+    op.app_changes(list.clone(), vec![(vp("m.md"), before)]);
+    d.pump(0);
+    d.send(change(Action::Modified, "m.md"), 10);
+    d.tick(210);
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(&events[0], Event::Changed(got) if *got == list));
 }
 
 /// 操作の終わりで写しに欠けていた親を加えたら、その追加（外部）を、アプリの変更より前の別の通知で送る
