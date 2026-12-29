@@ -130,7 +130,8 @@ pub struct VaultChangedPayload {
     /// 変更が起きた Vault の番号（`VaultInfo.session`）
     #[cfg_attr(test, ts(type = "number"))]
     pub session: u64,
-    /// 起きた順
+    /// 監視の処理役が処理した順。ディスクで起きた順とは限らない（設計書 8.5.1）。コマンドによる変更は、
+    /// コマンドが知らせた順に並ぶ
     pub changes: Vec<VaultChange>,
 }
 

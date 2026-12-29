@@ -477,7 +477,7 @@ Vault の中のノートの実体を、ファイルモードのタブが持っ�
 
 ### `vault-changed`
 
-内容：`{ session, changes: VaultChange[] }`（`session` は Vault の番号、`changes` は起きた順）。監視の通知は 200 ミリ秒まとめて 1 回で送る（設計書 8.5）。
+内容：`{ session, changes: VaultChange[] }`（`session` は Vault の番号、`changes` は監視の処理役が処理した順。ディスクで起きた順とは限らない。コマンドによる変更は、コマンドが知らせた順に並ぶ）。監視の通知は 200 ミリ秒まとめて 1 回で送る（設計書 8.5）。
 
 | `type` | 欄 | 意味 |
 |---|---|---|

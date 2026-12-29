@@ -307,7 +307,8 @@ export function updateTimes(
 }
 
 /**
- * vault-changed の変更を一覧に当てはめる（起きた順）。created は日時つきで足し、modified は日時（指紋の更新日時と作成日時）を
+ * vault-changed の変更を、並びの順に一覧に当てはめる。並びは監視の処理役が処理した順で、ディスクで起きた順とは限らない
+ * （設計書 8.5.1）。created は日時つきで足し、modified は日時（指紋の更新日時と作成日時）を
  * 更新し、renamed は日時を引き継ぐ（設計書 12.5）。
  */
 export function applyChanges(entries: readonly FileEntry[], changes: readonly VaultChange[]): FileEntry[] {
@@ -420,7 +421,7 @@ export function timesSnapshot(entries: readonly FileEntry[]): Map<string, EntryT
 }
 
 /**
- * 止めたときの日時の写しに、項目の増減・名前変更を起きた順に当てはめる。
+ * 止めたときの日時の写しに、項目の増減・名前変更を並びの順に当てはめる（並びは applyChanges と同じ）。
  * - removed：その項目と配下を除く（後で同じパスに作られた別の項目に、前の日時を使わない）
  * - created：そのパスを除く（増えた項目は今の日時で並べる）
  * - renamed：移動先と配下にあった古い写しを除いてから、移動元と配下の日時を新しいパスに付け替える
