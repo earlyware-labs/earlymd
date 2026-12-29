@@ -885,7 +885,8 @@ export type VaultChangedPayload = {
  */
 session: number, 
 /**
- * 起きた順
+ * 監視の処理役が処理した順。ディスクで起きた順とは限らない（設計書 8.5.1）。コマンドによる変更は、
+ * コマンドが知らせた順に並ぶ
  */
 changes: Array<VaultChange>, };
 

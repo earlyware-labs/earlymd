@@ -77,7 +77,7 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 /// 索引への更新の依頼
 #[derive(Debug, Clone)]
 pub(super) enum Work {
-    /// 監視・コマンドが知らせた変更（起きた順）
+    /// 監視・コマンドが知らせた変更（知らされた順。ディスクで起きた順とは限らない）
     Changes(Vec<VaultChange>),
     /// パス（フォルダなら配下ごと）をディスクから読み直す
     Reload(Vec<VaultPath>),
