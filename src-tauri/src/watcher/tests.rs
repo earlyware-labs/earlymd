@@ -4842,3 +4842,367 @@ fn queue_finish_sends_the_missing_parent_before_the_app_change() {
         if *list == [ext_created("dir", EntryKind::Folder)]));
     assert!(matches!(&events[1], Event::Changed(list) if *list == [app]));
 }
+
+// ───────────── 短い名前（8.3 形式）で届く記録（WX2） ─────────────
+
+#[test]
+fn short_name_shape() {
+    for name in [
+        "LONGNA~1.MD",
+        "longn~12.md",
+        "AB12CD~1",
+        "日本語~1.MD",
+        "A~1.B",
+    ] {
+        assert!(looks_like_short_name(name), "{name}");
+    }
+    for name in [
+        "a.md",
+        "~$doc.md",
+        "note.md~",
+        "draft~.md",
+        "a~b1.md",
+        "LONGNAME~1.MD",
+        "LONGNA~1.JSON",
+        "LONGNA~1.A.B",
+        "",
+    ] {
+        assert!(!looks_like_short_name(name), "{name}");
+    }
+}
+
+/// 短い名前のパスで消したノートとフォルダを、長い名前の `removed` で送る。直下に残っている項目は送らない
+#[test]
+fn short_name_removal_removes_the_long_name() {
+    let sb = Sandbox::new();
+    sb.write("long name of a note.md", "a");
+    sb.write("long name of a folder/x.md", "x");
+    sb.write("keep.md", "k");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("long name of a note.md")).unwrap();
+    d.send(change(Action::Removed, "LONGNA~1.MD"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("long name of a note.md", EntryKind::Note)]
+    );
+
+    d.recorder.clear();
+    fs::rename(
+        sb.path("long name of a folder"),
+        sb.base.join("outside/moved"),
+    )
+    .unwrap();
+    d.send(change(Action::Removed, "LONGNA~2"), 300);
+    d.tick(500);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("long name of a folder", EntryKind::Folder)]
+    );
+    let left: Vec<&String> = d.worker.snapshot.keys().collect();
+    assert_eq!(left, ["keep.md"]);
+}
+
+/// 短い名前のパスで名前を変えたノートは、新名の `created` と旧名の `removed` で送る
+#[test]
+fn short_name_rename_removes_the_long_name() {
+    let sb = Sandbox::new();
+    sb.write("long name of a note.md", "a");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("long name of a note.md"), sb.path("renamed.md")).unwrap();
+    d.send(renamed_pair("LONGNA~1.MD", "renamed.md"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_created("renamed.md", EntryKind::Note),
+            ext_removed("long name of a note.md", EntryKind::Note)
+        ]
+    );
+}
+
+/// 親フォルダも短い名前で届いたときは、実体のフォルダの直下を比べる
+#[test]
+fn short_name_of_the_parent_is_resolved() {
+    let sb = Sandbox::new();
+    sb.write("long folder/x.md", "x");
+    sb.write("long folder/keep.md", "k");
+    let mut d = Driven::installed(&sb);
+    d.worker
+        .probe_aliases
+        .insert("longfo~1".into(), "long folder".into());
+    fs::remove_file(sb.path("long folder/x.md")).unwrap();
+    d.send(change(Action::Removed, "LONGFO~1/x.md"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("long folder/x.md", EntryKind::Note)]
+    );
+}
+
+/// 消えたノートの短い名前を、別のノートが引き継いだときも、消えたノートの `removed` を送る
+#[test]
+fn short_name_taken_over_by_another_note() {
+    let sb = Sandbox::new();
+    sb.write("long name one.md", "1");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("long name one.md")).unwrap();
+    sb.write("long name two.md", "2");
+    d.worker
+        .probe_aliases
+        .insert("longna~1.md".into(), "long name two.md".into());
+    d.send(change(Action::Removed, "LONGNA~1.MD"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_created("long name two.md", EntryKind::Note),
+            ext_removed("long name one.md", EntryKind::Note)
+        ]
+    );
+}
+
+/// 短い名前の形でない記録では、親の直下を比べない（写しに無い一時ファイルの記録のたびに走査しない）
+#[test]
+fn other_names_do_not_compare_the_parent() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("a.md")).unwrap();
+    d.send(change(Action::Removed, "x.tmp"), 0);
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+}
+
+/// 短い名前の記録が、名前変更の組を崩さない。組が同じまとめの後ろにあるとき、受け口に届いているとき、
+/// 書き換え中で後回しになったときのどれでも、`renamed` を送る
+#[test]
+fn short_name_record_keeps_rename_pairs() {
+    for place in ["同じまとめ", "受け口", "後回し"] {
+        let sb = Sandbox::new();
+        sb.write("a.md", "a");
+        sb.write("long name of a note.md", "l");
+        let mut d = Driven::installed(&sb);
+        fs::remove_file(sb.path("long name of a note.md")).unwrap();
+        fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+        d.send(change(Action::Removed, "LONGNA~1.MD"), 0);
+        let mut op = None;
+        match place {
+            "受け口" => d.tx.send(Msg::Raw(renamed_pair("a.md", "b.md"))).unwrap(),
+            _ => d.send(renamed_pair("a.md", "b.md"), 10),
+        }
+        if place == "後回し" {
+            // 新名だけが書き換え中（旧名は書き換え中でないので、後回しの処理から見分ける）
+            op = Some(d.begin(&["b.md"]));
+        }
+        d.tick(200);
+        drop(op);
+        d.pump(210);
+        d.tick(500);
+        let mut changes = d.recorder.changes();
+        changes.sort_by_key(paths_of);
+        assert_eq!(
+            changes,
+            [
+                renamed("a.md", "b.md", EntryKind::Note, ChangeOrigin::External),
+                ext_removed("long name of a note.md", EntryKind::Note)
+            ],
+            "{place}"
+        );
+    }
+}
+
+/// 親フォルダの変更の記録が受け口に届いていても、消えたノートの照合を省かない（フォルダの `Path` は配下を
+/// 調べない）。親フォルダの名前変更が届いていれば、その組に任せて、組を崩さない
+#[test]
+fn short_name_record_with_a_pending_record_of_the_parent() {
+    for parent_renamed in [false, true] {
+        let sb = Sandbox::new();
+        sb.write("dir/long name of a note.md", "x");
+        sb.write("dir/keep.md", "k");
+        let mut d = Driven::installed(&sb);
+        fs::remove_file(sb.path("dir/long name of a note.md")).unwrap();
+        d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
+        let pending = if parent_renamed {
+            renamed_pair("dir", "new")
+        } else {
+            change(Action::Modified, "dir")
+        };
+        d.tx.send(Msg::Raw(pending)).unwrap();
+        d.tick(200);
+        if parent_renamed {
+            // 組に任せる。ディスクの名前変更は、組を照合する前に行う（直下を読んだ直後に起きた形）
+            assert_eq!(d.recorder.changes(), []);
+            fs::rename(sb.path("dir"), sb.path("new")).unwrap();
+        }
+        d.pump(210);
+        d.tick(500);
+        let expected = if parent_renamed {
+            vec![
+                renamed("dir", "new", EntryKind::Folder, ChangeOrigin::External),
+                ext_removed("new/long name of a note.md", EntryKind::Note),
+            ]
+        } else {
+            vec![ext_removed("dir/long name of a note.md", EntryKind::Note)]
+        };
+        assert_eq!(d.recorder.changes(), expected);
+    }
+}
+
+/// 親フォルダの状態を読めないときは、記録のパスを調べ直し、読めるようになってから違いを送る。調べ直しの上限を
+/// 超えても数え続け（ゆっくりの調べ直しに入る）、比べられたら調べ直しと未解決のキーを消す
+#[test]
+fn short_name_with_an_unreadable_parent_is_retried() {
+    let sb = Sandbox::new();
+    sb.write("long folder/x.md", "x");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("long folder/x.md")).unwrap();
+    d.worker
+        .probe_aliases
+        .insert("longfo~1".into(), "long folder".into());
+    d.worker.probe_errors.insert("longfo~1".into());
+    set_unresolved(&mut d, &[]);
+    d.worker
+        .retries
+        .insert("longfo~1/x.md".into(), MAX_RETRIES - 1);
+    d.send(change(Action::Removed, "LONGFO~1/x.md"), 0);
+    d.tick(200);
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("LONGFO~1/x.md")"#]);
+    d.tick(400);
+    assert_eq!(ops_text_of_stale(&d), [r#"Path("LONGFO~1/x.md")"#]);
+    assert_eq!(unresolved(&d), ["longfo~1/x.md"]);
+    assert_eq!(d.recorder.changes(), []);
+
+    d.worker.probe_errors.clear();
+    d.send(change(Action::Removed, "LONGFO~1/x.md"), 600);
+    d.tick(800);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("long folder/x.md", EntryKind::Note)]
+    );
+    assert!(d.worker.retries.is_empty());
+    assert!(d.worker.stale.is_empty());
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 親フォルダを読めずに調べ直す間に、同じフォルダの別のノートの名前が変わっても、組を崩さない
+#[test]
+fn short_name_retry_keeps_a_later_rename_pair() {
+    let sb = Sandbox::new();
+    sb.write("dir/long name of a note.md", "x");
+    sb.write("dir/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("dir/long name of a note.md")).unwrap();
+    d.worker.probe_errors.insert("dir".into());
+    d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
+    d.tick(200);
+    d.worker.probe_errors.clear();
+    fs::rename(sb.path("dir/a.md"), sb.path("dir/b.md")).unwrap();
+    d.send(renamed_pair("dir/a.md", "dir/b.md"), 300);
+    d.tick(400);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed(
+                "dir/a.md",
+                "dir/b.md",
+                EntryKind::Note,
+                ChangeOrigin::External
+            ),
+            ext_removed("dir/long name of a note.md", EntryKind::Note)
+        ]
+    );
+}
+
+/// 親フォルダの名前変更が受け口にあったので任せた照合は、名前が元に戻っていても、その後でもう一度行う
+#[test]
+fn short_name_with_a_parent_renamed_back() {
+    let sb = Sandbox::new();
+    sb.write("dir/long name of a note.md", "x");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("dir/long name of a note.md")).unwrap();
+    d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
+    d.tx.send(Msg::Raw(renamed_pair("dir", "tmp"))).unwrap();
+    d.tx.send(Msg::Raw(renamed_pair("tmp", "dir"))).unwrap();
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+    d.pump(210);
+    d.tick(500);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("dir/long name of a note.md", EntryKind::Note)]
+    );
+    assert!(d.worker.batch.is_empty());
+}
+
+/// 親フォルダの名前が変わっている間に照合が来て、その後で元の名前に戻ったときも、消えたノートの `removed` を送る。
+/// 戻らずに無くなったときは、親フォルダの `removed` だけを送り、調べ直しを終える
+#[test]
+fn short_name_while_the_parent_is_missing() {
+    for back in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("dir/long name of a note.md", "x");
+        let mut d = Driven::installed(&sb);
+        fs::remove_file(sb.path("dir/long name of a note.md")).unwrap();
+        let away = sb.base.join("outside/away");
+        fs::rename(sb.path("dir"), &away).unwrap();
+        d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
+        d.tick(200);
+        assert_eq!(d.recorder.changes(), []);
+        if back {
+            fs::rename(&away, sb.path("dir")).unwrap();
+        }
+        d.send(change(Action::Removed, "dir"), 300);
+        d.tick(400);
+        d.tick(600);
+        let expected = if back {
+            ext_removed("dir/long name of a note.md", EntryKind::Note)
+        } else {
+            ext_removed("dir", EntryKind::Folder)
+        };
+        assert_eq!(d.recorder.changes(), [expected]);
+        assert!(d.worker.batch.is_empty());
+        assert!(d.worker.retries.is_empty());
+    }
+}
+
+/// 親フォルダの中身を読めないときは、読めるようになってから配下を比べて違いを送る
+#[cfg(windows)]
+#[test]
+fn short_name_with_a_locked_parent_is_retried() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    let sb = Sandbox::new();
+    sb.write("dir/long name of a note.md", "x");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("dir/long name of a note.md")).unwrap();
+    let held = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(sb.path("dir"))
+        .unwrap();
+    d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+    assert_eq!(
+        ops_text(&d.worker.batch.ops),
+        [r#"Path("dir/LONGNA~1.MD")"#]
+    );
+    assert!(d.worker.batch.error.is_none());
+    drop(held);
+    d.tick(400);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_removed("dir/long name of a note.md", EntryKind::Note)]
+    );
+    assert!(d.worker.retries.is_empty());
+    assert_eq!(d.recorder.finished(), 0);
+}
+
+// WX1F：本物の監視での再現の試験（どれも `#[ignore]`）
+#[cfg(windows)]
+mod repro;
