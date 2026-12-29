@@ -997,6 +997,12 @@ struct Worker {
     rescan: Option<Rescan>,
     #[cfg(test)]
     scan_hook: Option<ScanHook>,
+    /// 状態を読めないことにするパスのキー（テスト用。[`Worker::probe`] が失敗する）
+    #[cfg(test)]
+    probe_errors: HashSet<String>,
+    /// 短い名前（8.3 形式）の代わり（テスト用。このキーのパスを調べると、値のパスの項目が見つかる）
+    #[cfg(test)]
+    probe_aliases: HashMap<String, String>,
     /// 内容の照合のためにファイルを読んだ回数（テストで、照合の重さを数える）
     #[cfg(test)]
     fingerprint_reads: usize,
@@ -1028,6 +1034,10 @@ impl Worker {
             rescan: None,
             #[cfg(test)]
             scan_hook: None,
+            #[cfg(test)]
+            probe_errors: HashSet::new(),
+            #[cfg(test)]
+            probe_aliases: HashMap::new(),
             #[cfg(test)]
             fingerprint_reads: 0,
         }
@@ -1283,6 +1293,15 @@ impl Worker {
 
     /// ディスクの今の状態を、走査と同じ規則で調べる（除外する・無い・Vault の外なら None）
     fn probe(&self, rel: &str) -> io::Result<Option<Found>> {
+        #[cfg(test)]
+        if self.probe_errors.contains(&key(rel)) {
+            return Err(io::Error::other("テストで読めなくした"));
+        }
+        #[cfg(test)]
+        let rel = self
+            .probe_aliases
+            .get(&key(rel))
+            .map_or(rel, String::as_str);
         let resolved = match self
             .vault
             .resolve(&VaultPath(rel.to_string()), PathUse::Access)
@@ -1586,7 +1605,19 @@ impl Worker {
         }
         match (old, found) {
             (None, None) => {}
-            (None, Some(found)) => self.add_found(found, out),
+            (None, Some(found)) => {
+                self.add_found(found, out);
+                if is_file && self.snapshot.contains_key(&k) && !self.stale.contains_key(&k) {
+                    // 写しに加えた（比べる基準が無いので内容は確かめない）：このファイルを調べ直す処理は、もう
+                    // 残っていない。ここで解かないと、未解決のキーが残り、再走査が終わらない（設計書 8.5.1）。
+                    // ゆっくりの調べ直しに処理が残っていれば、解くのはその処理に任せる（消すと、期限までに起きた
+                    // 変化を見落とす）。回数も消さない（消すと、次に読めないときの調べ直しが 200 ミリ秒後になり、
+                    // 後から届いた名前変更の組より先に旧名を照合する）
+                    if let Some(rescan) = &mut self.rescan {
+                        rescan.unresolved.remove(&k);
+                    }
+                }
+            }
             (Some(old), None) => self.remove_missing(&old, out),
             (Some(old), Some(found)) => {
                 // 親が写しから欠けていれば戻す（親子の整合）
@@ -1595,7 +1626,7 @@ impl Worker {
             }
         }
         if !is_file {
-            // ファイルは内容を確かめたとき（check_modified）に消す
+            // ファイルは内容を確かめたとき（check_modified）に消す（写しに加えたファイルの未解決のキーは、上で解く）
             self.settled(&k);
             self.settled(&key(rel));
         }
