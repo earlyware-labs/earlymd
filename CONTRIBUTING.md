@@ -55,7 +55,9 @@ issue やコメントに個人の情報を書いてしまったときは、次�
 2. 編集した後も、編集の履歴に前の文が残ります。コメントの上の **edited** を押し、消したい版を選び、**Options** の **Delete revision from history** を押します。履歴から版を消せるのは、コメントを書いた人と、リポジトリに書き込める人です。
 3. コメント全体を消すときは、コメントの右上の **...** のメニューの **Delete** を押します。issue の最初の本文は消せないので、1 と 2 の方法で消します。
 
-添付したファイル（画面の写真など）は、本文や履歴からリンクを消しても、ファイルそのものが消えるとは限りません。添付したファイルを消したいときは、ファイルの URL を issue やコメントに書き直さずに、[GitHub Support](https://support.github.com) に相談してください。
+添付したファイル（画面の写真など）は、issue のコメントや pull request の説明からリンクを消しても、ファイルそのものが消えるとは限りません。issue の最初の本文や編集の履歴から消したときにどうなるかは、GitHub の文書では確かめられていません。残っているものと考えてください。ファイルは、添付した時点で GitHub に送られます。pull request の説明に添付した画像は、説明を保存する前に消しても残ることがあります。
+
+添付したファイルを消したいときは、ファイルの URL を issue やコメントに書き直さずに、[GitHub Support](https://support.github.com) に相談してください。元の URL が分からなくても、消す手助けを受けられることがあります。くわしくは、GitHub の文書の [Removing GitHub-hosted attachments](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-anonymized-urls#removing-github-hosted-attachments) にあります。
 
 ## pull request を送るとき
 
