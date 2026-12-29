@@ -3569,3 +3569,835 @@ fn app_folder_created_while_the_parent_is_read_is_not_reported_as_external() {
     assert_eq!(Model::new(&snapshot_entries(&d)), actual(&d.vault));
     assert!(d.worker.batch.is_empty());
 }
+
+// ───────────── 処理の列の決まり（WQ1。設計書 8.5.1） ─────────────
+//
+// 列に入る順・取り出す順・調べ直しの待ち・後回しの単位を、1 つずつ固める。変更を取りこぼすと分かっている形は
+// ここでは固めない（設計書 8.5.1 の制限）
+
+/// 処理の列の中身（比べられる文にする）
+fn ops_text(ops: &[Op]) -> Vec<String> {
+    ops.iter().map(|op| format!("{op:?}")).collect()
+}
+
+/// 記録をまとめて 1 つの知らせにする
+fn records(list: &[(Action, &str)]) -> Raw {
+    Raw::Changes(
+        list.iter()
+            .map(|(action, rel)| RawChange {
+                action: *action,
+                rel: (*rel).into(),
+            })
+            .collect(),
+    )
+}
+
+/// 照合がパスを読んだ順（`Gap::Reconcile`・`Gap::Rename`）を記録する
+fn log_reads(d: &Driven) -> Arc<Mutex<Vec<String>>> {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let out = Arc::clone(&log);
+    *lock(&d.worker.shared.gap_hook) = Some(Box::new(move |at, rel| {
+        if matches!(at, Gap::Reconcile | Gap::Rename) {
+            lock(&out).push(format!("{at:?} {rel}"));
+        }
+    }));
+    log
+}
+
+fn ext_created(rel: &str, kind: EntryKind) -> VaultChange {
+    VaultChange::Created {
+        path: vp(rel),
+        kind,
+        origin: ChangeOrigin::External,
+        modified: None,
+        created: None,
+    }
+}
+
+fn ext_removed(rel: &str, kind: EntryKind) -> VaultChange {
+    VaultChange::Removed {
+        path: vp(rel),
+        kind,
+        origin: ChangeOrigin::External,
+    }
+}
+
+fn ext_modified(sb: &Sandbox, rel: &str) -> VaultChange {
+    VaultChange::Modified {
+        path: vp(rel),
+        fingerprint: disk_fp(sb, rel),
+        origin: ChangeOrigin::External,
+        created: None,
+    }
+}
+
+fn renamed(from: &str, to: &str, kind: EntryKind, origin: ChangeOrigin) -> VaultChange {
+    VaultChange::Renamed {
+        from: vp(from),
+        to: vp(to),
+        kind,
+        origin,
+    }
+}
+
+/// 記録は届いた順に列に入る。旧名の次の記録が新名なら（知らせが分かれていても）組にし、違えば旧名を
+/// その記録の前に単独で入れる。まとめ終えるときに残った旧名は、列の最後に単独で入れる
+#[test]
+fn queue_pairs_only_adjacent_rename_records() {
+    let mut batch = Batch::default();
+    batch.add(records(&[
+        (Action::Added, "a.md"),
+        (Action::RenamedOld, "b.md"),
+    ]));
+    batch.add(records(&[
+        (Action::RenamedNew, "c.md"),    // 直前の旧名と組になる
+        (Action::RenamedOld, "d.md"),    // 次が新名でないので単独
+        (Action::Modified, "e.md"),      //
+        (Action::RenamedNew, "f.md"),    // 旧名が無いので単独
+        (Action::RenamedOld, "g.md"),    // 次も旧名なので単独
+        (Action::RenamedOld, "last.md"), // 対が来ない
+    ]));
+    batch.ops.push(Op::Path("stale.md".into()));
+    assert_eq!(
+        ops_text(&batch.take_ops()),
+        [
+            r#"Path("a.md")"#,
+            r#"Rename("b.md", "c.md")"#,
+            r#"Path("d.md")"#,
+            r#"Path("e.md")"#,
+            r#"Path("f.md")"#,
+            r#"Path("g.md")"#,
+            r#"Path("stale.md")"#,
+            r#"Path("last.md")"#,
+        ]
+    );
+    assert!(batch.is_empty());
+}
+
+/// 1 回のまとめにあふれとエラーの両方があれば、理由は最初のエラーにする。取り出すとどちらも消える
+#[test]
+fn queue_alarm_prefers_the_first_error() {
+    let mut batch = Batch::default();
+    batch.add(Raw::Overflow);
+    batch.add(Raw::Error("1".into()));
+    batch.add(Raw::Error("2".into()));
+    assert!(matches!(
+        batch.take_alarm(),
+        Some(RescanReason::WatcherError { message }) if message == "1"
+    ));
+    assert!(batch.take_alarm().is_none());
+    assert!(batch.is_empty());
+}
+
+/// 受信済みの知らせ → 時刻になった処理 → 受け口の知らせ、の順に処理する
+#[test]
+fn queue_backlog_then_timer_then_channel() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    sb.write("backlog.md", "1");
+    sb.write("channel.md", "2");
+    d.worker
+        .backlog
+        .push_back(Msg::Raw(change(Action::Added, "backlog.md")));
+    d.tx.send(Msg::Raw(change(Action::Added, "channel.md")))
+        .unwrap();
+    d.tx.send(Msg::Stop).unwrap();
+    d.worker.deadline = Some(Instant::now());
+    let recorder = d.recorder.clone();
+    d.worker.run();
+    assert_eq!(
+        recorder.changes(),
+        [ext_created("backlog.md", EntryKind::Note)],
+        "受け口の記録は、時刻になったまとめに入らない"
+    );
+}
+
+/// 同じパスの単独の照合は 1 回にまとめる。間に名前変更があれば、その後でもう一度照合する
+#[test]
+fn queue_same_path_is_reconciled_once_until_a_rename() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("b.md", "b");
+    let mut d = Driven::installed(&sb);
+    let reads = log_reads(&d);
+    d.send(
+        records(&[
+            (Action::Modified, "a.md"),
+            (Action::Modified, "b.md"),
+            (Action::Modified, "A.md"),
+            (Action::RenamedOld, "x.md"),
+            (Action::RenamedNew, "y.md"),
+            (Action::Modified, "a.md"),
+        ]),
+        0,
+    );
+    d.tick(200);
+    assert_eq!(
+        *lock(&reads),
+        [
+            "Reconcile a.md",
+            "Reconcile b.md",
+            "Rename y.md",
+            "Reconcile x.md",
+            "Reconcile y.md",
+            "Reconcile a.md",
+        ]
+    );
+}
+
+/// 後回しにした処理は、次のまとめの先頭に入る（後から届いた記録より先に照合する）
+#[test]
+fn queue_deferred_ops_run_before_later_records() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("z.md", "z");
+    let mut d = Driven::installed(&sb);
+    let reads = log_reads(&d);
+    let op = d.begin(&["z.md"]);
+    d.send(change(Action::Modified, "z.md"), 0);
+    d.tick(200);
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("z.md")"#]);
+    assert_eq!(
+        d.worker.deadline,
+        Some(d.at(400)),
+        "200 ミリ秒後に照合し直す"
+    );
+    drop(op);
+    d.pump(250);
+    d.send(change(Action::Modified, "a.md"), 300);
+    d.tick(399);
+    assert!(lock(&reads).is_empty());
+    d.tick(400);
+    assert_eq!(*lock(&reads), ["Reconcile z.md", "Reconcile a.md"]);
+}
+
+/// ゆっくりの調べ直しは、時刻になるとすべて列の最後に入り、まとめの 200 ミリ秒を待たずに処理する
+#[test]
+fn queue_stale_ops_run_last_and_cut_the_batch_short() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let reads = log_reads(&d);
+    for rel in ["slow1.md", "slow2.md"] {
+        d.worker.stale.insert(rel.into(), Op::Path(rel.into()));
+    }
+    d.worker.stale_at = Some(d.at(100));
+    d.send(change(Action::Modified, "new.md"), 50);
+    d.tick(99);
+    assert!(lock(&reads).is_empty());
+    d.tick(100);
+    let mut reads = lock(&reads).clone();
+    assert_eq!(reads.remove(0), "Reconcile new.md");
+    reads.sort(); // ゆっくりの調べ直しどうしの順は決まっていない
+    assert_eq!(reads, ["Reconcile slow1.md", "Reconcile slow2.md"]);
+    assert!(d.worker.stale.is_empty());
+    assert_eq!(d.worker.stale_at, None);
+}
+
+/// 読めないファイルは、25 回目の失敗までは 200 ミリ秒ごと、26 回目からは 5 秒ごとに調べ直す。
+/// ゆっくりの調べ直しでまた失敗したら、200 ミリ秒ごとには戻らない
+#[cfg(windows)]
+#[test]
+fn queue_retry_moves_to_the_slow_interval_after_the_limit() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sb = Sandbox::new();
+    sb.write("locked.md", "old");
+    let mut d = Driven::installed(&sb);
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(sb.path("locked.md"))
+        .unwrap();
+    d.send(change(Action::Modified, "locked.md"), 0);
+    for n in 1..=u64::from(MAX_RETRIES) {
+        d.tick(n * 200 - 1);
+        assert_eq!(d.worker.fingerprint_reads as u64, n - 1);
+        d.tick(n * 200);
+        assert_eq!(d.worker.fingerprint_reads as u64, n);
+        assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("locked.md")"#]);
+        assert!(d.worker.stale.is_empty());
+    }
+    let before = Instant::now();
+    d.tick(u64::from(MAX_RETRIES + 1) * 200);
+    let after = Instant::now();
+    assert!(d.worker.batch.is_empty());
+    assert_eq!(d.worker.deadline, None);
+    assert!(d.worker.stale.contains_key("locked.md"));
+    let at = d.worker.stale_at.unwrap();
+    assert!(before + STALE_INTERVAL <= at && at <= after + STALE_INTERVAL);
+
+    // 5 秒ごとの調べ直しでまた失敗した
+    d.worker.tick(at);
+    assert_eq!(d.worker.fingerprint_reads as u32, MAX_RETRIES + 2);
+    assert!(d.worker.batch.is_empty());
+    assert!(d.worker.stale.contains_key("locked.md"));
+    assert!(d.worker.stale_at.is_some());
+}
+
+/// ゆっくりの調べ直しの時刻は、最初の 1 件で決まる。後から入ったものは時刻を延ばさない
+#[test]
+fn queue_slow_interval_starts_with_the_first_stale_op() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let first = d.at(1234);
+    d.worker.stale_at = Some(first);
+    d.worker.retries.insert("b.md".into(), MAX_RETRIES);
+    let mut out = Out::default();
+    d.worker
+        .retry("b.md", &io::Error::other("読めない"), &mut out);
+    assert!(out.deferred.is_empty());
+    assert!(d.worker.stale.contains_key("b.md"));
+    assert_eq!(d.worker.stale_at, Some(first));
+}
+
+/// 書き換え中の処理は、受け取った単位（単独・組・部分木）のまま後回しにする。書き換え中とみなすのは、印の
+/// 付いたパスとその配下で、印の付いたパスの親は照合する
+#[test]
+fn queue_busy_ops_are_deferred_as_they_are() {
+    let sb = Sandbox::new();
+    sb.write("d/x.md", "x");
+    sb.write("p/c.md", "c");
+    let mut d = Driven::installed(&sb);
+    let reads = log_reads(&d);
+    let _op = d.begin(&["d", "p/c.md"]);
+    let ops = vec![
+        Op::Path("d/x.md".into()),
+        Op::Tree("d".into()),
+        Op::Rename("d/x.md".into(), "y.md".into()),
+        Op::Rename("z.md".into(), "d/z.md".into()),
+        Op::Path("p".into()),
+    ];
+    let mut expected = ops_text(&ops);
+    expected.pop();
+    let deferred = d.worker.apply_ops(ops);
+    assert_eq!(ops_text(&deferred), expected);
+    assert_eq!(*lock(&reads), ["Reconcile p"]);
+    assert_eq!(d.recorder.count(), 0);
+}
+
+/// 旧名を読んでいる間に旧名の操作が始まっても、組のまま後回しにする
+#[test]
+fn queue_rename_marked_while_reading_stays_a_pair() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    let (shared, tx) = (Arc::clone(&d.worker.shared), d.tx.clone());
+    let held: Arc<Mutex<Option<Operation>>> = Arc::default();
+    let slot = Arc::clone(&held);
+    d.gap_once(Gap::Rename, "b.md", move || {
+        *lock(&slot) = Some(begin_op(&shared, &tx, &["a.md"]));
+    });
+    let deferred = d
+        .worker
+        .apply_ops(vec![Op::Rename("a.md".into(), "b.md".into())]);
+    assert!(lock(&held).is_some());
+    assert_eq!(ops_text(&deferred), [r#"Rename("a.md", "b.md")"#]);
+    assert_eq!(d.recorder.count(), 0);
+}
+
+/// 追加されたフォルダの中に書き換え中の子があれば、その子だけを単独で後回しにし、ほかは送る
+#[test]
+fn queue_busy_child_of_an_added_folder_is_deferred_alone() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    sb.write("new/busy.md", "b");
+    sb.write("new/free.md", "f");
+    let _op = d.begin(&["new/busy.md"]);
+    let deferred = d.worker.apply_ops(vec![Op::Path("new".into())]);
+    assert_eq!(ops_text(&deferred), [r#"Path("new/busy.md")"#]);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_created("new", EntryKind::Folder),
+            ext_created("new/free.md", EntryKind::Note),
+        ]
+    );
+}
+
+/// 印は操作の数だけ重なり、最後の操作の終わりを処理役が**処理する**まで外れない
+#[test]
+fn queue_marks_last_until_every_finish_is_processed() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "n");
+    let mut d = Driven::installed(&sb);
+    let first = d.begin(&["n.md"]);
+    let second = d.begin(&["n.md"]);
+    fs::remove_file(sb.path("n.md")).unwrap();
+    d.send(change(Action::Removed, "n.md"), 0);
+    drop(first);
+    d.pump(100);
+    d.tick(200);
+    assert_eq!(d.recorder.count(), 0, "2 つ目の操作が残っている");
+    drop(second);
+    d.tick(400);
+    assert_eq!(d.recorder.count(), 0, "終わりが届いただけでは外れない");
+    d.pump(500);
+    d.tick(600);
+    assert_eq!(d.recorder.changes(), [ext_removed("n.md", EntryKind::Note)]);
+}
+
+/// 組を名前変更として送れないときは、旧名、新名の順に単独で照合する
+#[test]
+fn queue_broken_pair_reconciles_old_then_new() {
+    use EntryKind::{File, Folder, Note};
+    /// 場合の名前・ディスクの変え方・旧名・新名・期待する変更
+    type Case = (
+        &'static str,
+        fn(&Sandbox),
+        &'static str,
+        &'static str,
+        fn(&Sandbox) -> Vec<VaultChange>,
+    );
+    let cases: [Case; 6] = [
+        (
+            "旧名が写しに無い",
+            |sb| sb.write("b.md", "b"),
+            "unknown.md",
+            "b.md",
+            |_| vec![ext_created("b.md", Note)],
+        ),
+        (
+            "新名がディスクに無い",
+            |sb| fs::remove_file(sb.path("a.md")).unwrap(),
+            "a.md",
+            "b.md",
+            |_| vec![ext_removed("a.md", Note)],
+        ),
+        (
+            "旧名がディスクに残っている",
+            |sb| sb.write("b.md", "b"),
+            "a.md",
+            "b.md",
+            |_| vec![ext_created("b.md", Note)],
+        ),
+        (
+            "新名が写しにある",
+            |sb| fs::rename(sb.path("a.md"), sb.path("taken.md")).unwrap(),
+            "a.md",
+            "taken.md",
+            |sb| vec![ext_removed("a.md", Note), ext_modified(sb, "taken.md")],
+        ),
+        (
+            "新名の親が写しに無い",
+            |sb| {
+                fs::create_dir(sb.path("new")).unwrap();
+                fs::rename(sb.path("a.md"), sb.path("new/b.md")).unwrap();
+            },
+            "a.md",
+            "new/b.md",
+            |_| {
+                vec![
+                    ext_removed("a.md", Note),
+                    ext_created("new", Folder),
+                    ext_created("new/b.md", Note),
+                ]
+            },
+        ),
+        (
+            "種類が変わる",
+            |sb| fs::rename(sb.path("a.md"), sb.path("a.txt")).unwrap(),
+            "a.md",
+            "a.txt",
+            |_| vec![ext_removed("a.md", Note), ext_created("a.txt", File)],
+        ),
+    ];
+    for (name, act, old, new, expected) in cases {
+        let sb = Sandbox::new();
+        sb.write("a.md", "a");
+        sb.write("taken.md", "taken");
+        let mut d = Driven::installed(&sb);
+        act(&sb);
+        let reads = log_reads(&d);
+        d.send(renamed_pair(old, new), 0);
+        d.tick(200);
+        assert_eq!(d.recorder.changes(), expected(&sb), "{name}");
+        assert_eq!(
+            *lock(&reads),
+            [
+                format!("Rename {new}"),
+                format!("Reconcile {old}"),
+                format!("Reconcile {new}"),
+            ],
+            "{name}"
+        );
+        assert_eq!(
+            Model::new(&snapshot_entries(&d)),
+            actual(&d.vault),
+            "{name}"
+        );
+    }
+}
+
+/// 組の片方が除外する名前なら、もう片方だけを単独で照合する。両方なら何もしない
+#[test]
+fn queue_pair_with_an_excluded_name_reconciles_the_other() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let reads = log_reads(&d);
+    d.send(renamed_pair(".n.md.1.tmp", "n.md"), 0);
+    d.send(renamed_pair("m.md", ".m.md.bak"), 0);
+    d.send(renamed_pair(".a.tmp", ".b.tmp"), 0);
+    d.tick(200);
+    assert_eq!(*lock(&reads), ["Reconcile n.md", "Reconcile m.md"]);
+}
+
+/// 名前変更を送った後に、ノートなら内容を、フォルダなら配下を、新しいパスで照合する
+#[test]
+fn queue_rename_is_followed_by_the_contents_of_the_new_path() {
+    let ext = ChangeOrigin::External;
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("dir/keep.md", "k");
+    sb.write("dir/gone.md", "g");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    sb.write("b.md", "書き換えた");
+    fs::rename(sb.path("dir"), sb.path("moved")).unwrap();
+    fs::remove_file(sb.path("moved/gone.md")).unwrap();
+    sb.write("moved/new.md", "n");
+    d.send(renamed_pair("a.md", "b.md"), 0);
+    d.send(renamed_pair("dir", "moved"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("a.md", "b.md", EntryKind::Note, ext),
+            ext_modified(&sb, "b.md"),
+            renamed("dir", "moved", EntryKind::Folder, ext),
+            ext_removed("moved/gone.md", EntryKind::Note),
+            ext_created("moved/new.md", EntryKind::Note),
+        ]
+    );
+}
+
+/// アプリの大文字・小文字だけの名前変更を写しに当てた後に、同じ組の記録が届いても、内容だけを照合する
+#[test]
+fn queue_pair_already_applied_by_the_app_checks_only_the_contents() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "n");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["n.md", "N.md"]);
+    finish_note_rename(&sb, op, "n.md", "N.md");
+    d.pump(0);
+    sb.write("N.md", "外部が書いた");
+    let reads = log_reads(&d);
+    d.send(renamed_pair("n.md", "N.md"), 10);
+    d.tick(210);
+    assert_eq!(*lock(&reads), ["Rename N.md", "Reconcile N.md"]);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("n.md", "N.md", EntryKind::Note, ChangeOrigin::App),
+            ext_modified(&sb, "N.md"),
+        ]
+    );
+}
+
+/// 無くなった項目の親も無くなっていれば、一番上の無くなった親の削除 1 件にまとめる
+#[test]
+fn queue_removed_child_is_reported_as_its_topmost_missing_parent() {
+    let sb = Sandbox::new();
+    sb.write("p/q/x.md", "x");
+    let mut d = Driven::installed(&sb);
+    fs::remove_dir_all(sb.path("p")).unwrap();
+    d.send(
+        records(&[
+            (Action::Removed, "p/q/x.md"),
+            (Action::Removed, "p/q"),
+            (Action::Removed, "p"),
+        ]),
+        0,
+    );
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), [ext_removed("p", EntryKind::Folder)]);
+}
+
+/// あふれは、まとめの中の処理（後回し・対を待つ旧名・あふれの後に届いた記録を含む）を捨てる。ゆっくりの
+/// 調べ直し・回数・未解決・書き換え中の印は残す。走査し直している間のあふれは、`started` を重ねない
+#[test]
+fn queue_overflow_drops_the_batch_and_keeps_the_rest() {
+    let sb = Sandbox::new();
+    sb.write("busy.md", "b");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["busy.md"]);
+    d.send(change(Action::Modified, "busy.md"), 0);
+    d.tick(200);
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("busy.md")"#]);
+
+    let slow = Op::Path("slow.md".into());
+    d.worker.stale.insert("slow.md".into(), slow);
+    d.worker.stale_at = Some(d.at(3000));
+    d.worker.retries.insert("slow.md".into(), MAX_RETRIES + 1);
+    let scans = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&scans);
+    // 1 回目の走査だけ失敗する
+    d.worker.scan_hook = Some(Box::new(move || count.fetch_add(1, Ordering::SeqCst) == 0));
+    d.send(Raw::Overflow, 300);
+    d.send(change(Action::Modified, "after.md"), 310);
+    d.send(change(Action::RenamedOld, "old.md"), 320);
+    d.tick(400);
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    assert!(d.worker.batch.is_empty(), "{:?}", d.worker.batch.ops);
+    assert!(d.worker.stale.contains_key("slow.md"));
+    assert_eq!(d.worker.retries.get("slow.md"), Some(&(MAX_RETRIES + 1)));
+    assert!(d.worker.busy("busy.md"));
+
+    // 待っている間に、もう一度あふれる
+    let rescan = d.worker.rescan.as_mut().unwrap();
+    rescan.unresolved.insert("slow.md".into());
+    d.send(Raw::Overflow, 500);
+    d.tick(1399);
+    assert_eq!(scans.load(Ordering::SeqCst), 1, "1 秒の待ちを縮めない");
+    d.tick(1400);
+    assert_eq!(scans.load(Ordering::SeqCst), 2, "1 秒の待ちを延ばさない");
+    let rescan = d.worker.rescan.as_ref().unwrap();
+    assert!(rescan.unresolved.contains("slow.md"));
+    assert!(d.worker.stale.contains_key("slow.md"));
+    // 書き換え中のものは、走査の照合が改めて後回しにする
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("busy.md")"#]);
+
+    drop(op);
+    d.pump(1500);
+    d.tick(1600);
+    assert_eq!(d.recorder.finished(), 0, "未解決が残っている");
+    d.tick(3000);
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 2, "started と finished だけ: {events:?}");
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 走査に失敗した後の待ちの間に、別の用事で処理役が動いてあふれを取り出しても、待ちは縮まない
+#[test]
+fn queue_overflow_does_not_shorten_the_wait_after_a_failed_scan() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    let scans = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&scans);
+    d.worker.scan_hook = Some(Box::new(move || count.fetch_add(1, Ordering::SeqCst) == 0));
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    d.send(Raw::Overflow, 300);
+    // 待ちの間に処理役を動かす（ゆっくりの調べ直しの時刻だけが残り、処理は無い）
+    d.worker.stale_at = Some(d.at(600));
+    d.tick(600);
+    assert!(!d.worker.batch.overflow, "あふれは取り出した");
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    d.tick(1199);
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    d.tick(1200);
+    assert_eq!(scans.load(Ordering::SeqCst), 2);
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 全体の走査の後は、同じ回の中で、前からの処理 → 走査の照合が後回しにしたもの → 走査の間に記録が届いた
+/// パスの部分木、の順に照合する。受信済みの記録は消えず、次のまとめでもう一度照合する
+#[test]
+fn queue_order_after_a_full_scan() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("b.md", "b");
+    sb.write("c.md", "c");
+    sb.write("dir/x.md", "x");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["b.md", "c.md"]);
+    let tx = d.tx.clone();
+    let mut first = true;
+    d.worker.scan_hook = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            return true;
+        }
+        let _ = tx.send(Msg::Raw(change(Action::Modified, "dir")));
+        false
+    }));
+    d.send(Raw::Overflow, 0);
+    d.tick(200); // 失敗：1 秒待つ
+    d.send(change(Action::Modified, "a.md"), 500);
+    d.send(change(Action::Modified, "b.md"), 510);
+    let scanned = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&scanned);
+    *lock(&d.worker.shared.gap_hook) = Some(Box::new(move |at, rel| {
+        lock(&seen).push(format!("{at:?} {rel}"));
+    }));
+    d.tick(1200);
+    assert_eq!(
+        *lock(&scanned),
+        [
+            // 走査の照合（a.md・b.md・dir は外す。c.md は書き換え中）は dir/x.md も外すので、何も読まない
+            "Reconcile a.md",       // 待っている間に届いた記録
+            "Fingerprint a.md",     //
+            "Reconcile dir",        // 部分木（受信済みの記録のパスが先）
+            "Fingerprint dir/x.md", //
+            "Reconcile a.md",       // 部分木（まとめの中のパス）
+            "Fingerprint a.md",
+        ]
+    );
+    // 書き換え中で残った処理も同じ順に並ぶ：前からの処理、走査の照合の後回し、部分木
+    let left = [r#"Path("b.md")"#, r#"Path("c.md")"#, r#"Tree("b.md")"#];
+    assert_eq!(ops_text(&d.worker.batch.ops), left);
+    assert_eq!(d.recorder.finished(), 0, "後回しが残っている");
+    drop(op);
+    d.pump(1250);
+    assert_eq!(ops_text(&d.worker.batch.ops[..3]), left);
+    assert_eq!(ops_text(&d.worker.batch.ops[3..]), [r#"Path("dir")"#]);
+    d.tick(1400);
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 走査の結果との照合は、無くなったものを浅い順に、増えたものを走査の順（親が先）に送る。書き換え中の項目は
+/// 単独で、書き換え中の子を持つ無くなったフォルダは部分木で後回しにする
+#[test]
+fn queue_diff_order_and_deferral_units() {
+    let sb = Sandbox::new();
+    for rel in ["a/deep.md", "a/keep.md", "dir/busy.md", "gone.md"] {
+        sb.write(rel, rel);
+    }
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("a/deep.md")).unwrap();
+    fs::remove_file(sb.path("gone.md")).unwrap();
+    fs::remove_dir_all(sb.path("dir")).unwrap();
+    sb.write("new/x.md", "x");
+    sb.write("held.md", "h");
+    let _op = d.begin(&["dir/busy.md", "held.md"]);
+    let entries = d.vault.scan().unwrap().entries;
+    let mut out = Out::default();
+    d.worker.diff(None, entries, &HashSet::new(), &mut out);
+    let changes: Vec<VaultChange> = out
+        .changes
+        .into_iter()
+        .map(VaultChange::without_times)
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ext_removed("gone.md", EntryKind::Note),
+            ext_removed("a/deep.md", EntryKind::Note),
+            ext_created("new", EntryKind::Folder),
+            ext_created("new/x.md", EntryKind::Note),
+        ]
+    );
+    assert_eq!(
+        ops_text(&out.deferred),
+        [
+            r#"Tree("dir")"#,
+            r#"Path("dir/busy.md")"#,
+            r#"Path("held.md")"#,
+        ]
+    );
+}
+
+/// 未解決のキーは、フォルダの項目は単独の照合で、ファイルは内容を確かめたときに、フォルダの配下は部分木の
+/// 走査ができたときに、それぞれ解ける。フォルダの単独の照合では、配下のキーは解けない
+#[test]
+fn queue_unresolved_keys_are_settled_by_their_own_check() {
+    let sb = Sandbox::new();
+    sb.write("dir/x.md", "x");
+    let mut d = Driven::installed(&sb);
+    let tree = Worker::tree_key("dir");
+    d.worker.rescan = Some(Rescan {
+        scanned: true,
+        failures: 0,
+        retry_at: None,
+        unresolved: ["dir", "dir/x.md", &tree].map(String::from).into(),
+    });
+    let left = |d: &Driven| {
+        let mut keys: Vec<String> = d
+            .worker
+            .rescan
+            .as_ref()
+            .unwrap()
+            .unresolved
+            .iter()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+    d.worker.apply_ops(vec![Op::Path("dir".into())]);
+    assert_eq!(left(&d), [tree.clone(), "dir/x.md".into()]);
+    d.worker.apply_ops(vec![Op::Path("dir/x.md".into())]);
+    assert_eq!(left(&d), [tree]);
+    d.worker.apply_ops(vec![Op::Tree("dir".into())]);
+    assert!(left(&d).is_empty());
+}
+
+/// 親の無い項目が写しにあれば、`finished` の前にその項目を照合し、親を加えてから終える
+#[test]
+fn queue_orphans_are_reconciled_before_finished() {
+    let sb = Sandbox::new();
+    sb.write("dir/n.md", "n");
+    let mut d = Driven::installed(&sb);
+    d.worker.snapshot.remove("dir");
+    d.worker.rescan = Some(Rescan {
+        scanned: true,
+        failures: 0,
+        retry_at: None,
+        unresolved: HashSet::new(),
+    });
+    d.worker.deadline = Some(d.at(200));
+    d.tick(200);
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("dir/n.md")"#]);
+    assert_eq!(d.recorder.count(), 0);
+    d.tick(400);
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(&events[0], Event::Changed(list)
+        if *list == [ext_created("dir", EntryKind::Folder)]));
+    assert!(matches!(
+        &events[1],
+        Event::Rescan(VaultRescanPayload::Finished { .. })
+    ));
+}
+
+/// アプリの操作の終わりは、まとめを待たずにすぐ送る（先に届いてまとめている外部の記録より先に届く）。
+/// フォルダの移動先の部分木は列の最後に入れる。まとめの時刻は変えない
+#[test]
+fn queue_finish_is_sent_at_once_and_queues_the_moved_folder_last() {
+    let sb = Sandbox::new();
+    sb.write("work/a.md", "a");
+    sb.write("other.md", "o");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("other.md")).unwrap();
+    d.send(change(Action::Removed, "other.md"), 0);
+    let op = d.begin(&["work", "done"]);
+    fs::rename(sb.path("work"), sb.path("done")).unwrap();
+    let app = renamed("work", "done", EntryKind::Folder, ChangeOrigin::App);
+    op.app_changes(vec![app.clone()], vec![]);
+    d.pump(50);
+    assert_eq!(d.recorder.changes(), std::slice::from_ref(&app));
+    assert_eq!(
+        ops_text(&d.worker.batch.ops),
+        [r#"Path("other.md")"#, r#"Tree("done")"#]
+    );
+    assert_eq!(d.worker.deadline, Some(d.at(200)));
+    assert!(!d.worker.busy("done"));
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [app, ext_removed("other.md", EntryKind::Note)]
+    );
+}
+
+/// 操作の終わりで写しに欠けていた親を加えたら、その追加（外部）を、アプリの変更より前の別の通知で送る
+#[test]
+fn queue_finish_sends_the_missing_parent_before_the_app_change() {
+    let sb = Sandbox::new();
+    sb.write("dir/n.md", "n");
+    let mut d = Driven::installed(&sb);
+    d.worker.snapshot.remove("dir");
+    let fingerprint = disk_fp(&sb, "dir/n.md");
+    let app = VaultChange::Modified {
+        path: vp("dir/n.md"),
+        fingerprint: fingerprint.clone(),
+        origin: ChangeOrigin::App,
+        created: None,
+    };
+    d.begin(&["dir/n.md"])
+        .app_changes(vec![app.clone()], vec![(vp("dir/n.md"), fingerprint)]);
+    d.pump(0);
+    let events = d.recorder.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(&events[0], Event::Changed(list)
+        if *list == [ext_created("dir", EntryKind::Folder)]));
+    assert!(matches!(&events[1], Event::Changed(list) if *list == [app]));
+}
