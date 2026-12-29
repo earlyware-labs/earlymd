@@ -61,6 +61,9 @@
 //!   写しをその変更と指紋に合わせ（その時点のディスクは読まない）、`origin: "app"` で送る。保留していた通知は
 //!   この指紋と比べるので、作成の直後に外部が書き換えていれば `modified`（`external`）が届く。
 //! - 失敗したら [`Operation`] を落とすだけでよい（保留を解く）。
+//! - アプリがノートの名前を変えたときは、写しを上書きする前に、写しの指紋と、渡された移動の後の指紋を比べる。
+//!   違えば、照合の前に外部が書き換えていたので、`renamed`（app）の後に、移動先のパスの `modified`（external）を送る。
+//!   このときも本文は読み直さず、渡された指紋を使う。作成日時だけは、指紋に無いので移動先で調べる。
 //! - アプリがフォルダを移動したときは、`renamed`（app）を送った後に、移動先の配下をディスクと照合する
 //!   （移動の直前・途中の外部の追加・削除・書き換えを、移動先のパスの external の変更で補う。B4）。
 //! - 監視を始められなかった Vault（[`Watchers::switch_unwatched`]）でも [`Watchers::begin`] は操作を返し、
@@ -2126,8 +2129,19 @@ impl Worker {
                 let changes: Vec<VaultChange> =
                     changes.into_iter().filter_map(filter_app_change).collect();
                 let mut out = Out::default();
+                let mut overtaken = Vec::new();
                 for change in &changes {
+                    // 名前変更は、写しを新しい基準で上書きする前に、前の基準を控えて比べる
+                    let before = match change {
+                        VaultChange::Renamed { from, .. } => {
+                            self.snapshot.get(&from.key()).cloned()
+                        }
+                        _ => None,
+                    };
                     self.apply_app(change, &written, &mut out);
+                    if let (VaultChange::Renamed { to, .. }, Some(before)) = (change, before) {
+                        overtaken.extend(self.overtaken_edit(&before, to, &written, &changes));
+                    }
                 }
                 // 欠けていた親の追加（external）を先に、アプリの変更を後に送る
                 self.emit(out.changes);
@@ -2148,7 +2162,8 @@ impl Worker {
                         _ => None,
                     })
                     .collect();
-                self.emit(changes);
+                // 名前変更が追い越した外部の書き換えは、`renamed` の後に、移動先のパスで送る
+                self.emit(changes.into_iter().chain(overtaken).collect());
                 self.batch.ops.extend(moved);
             }
         }
@@ -2161,6 +2176,63 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// アプリの名前変更が追い越した外部の書き換えがあれば、移動先 `to` の `modified`（external）を作る。
+    /// [`Worker::apply_app`] が名前変更を写しに当てはめた直後に呼ぶ。`before` は、当てはめる前の写しの項目
+    ///
+    /// コマンドが渡す基準 `written` は、照合の前に外部が書き換えた内容も含む。これを写しの基準にすると、後で届く
+    /// 記録を照合しても違いが見つからない。ここで前の指紋と比べないと、その書き換えはどこからも届かない。
+    /// 前の指紋が未計算のノートは、更新日時か大きさが違うか、旧名の記録が照合を待っていれば送る
+    /// （未計算のノートに通知が来たときと同じ扱い。[`Worker::check_modified`]）
+    fn overtaken_edit(
+        &mut self,
+        before: &Entry,
+        to: &VaultPath,
+        written: &HashMap<String, Fingerprint>,
+        changes: &[VaultChange],
+    ) -> Option<VaultChange> {
+        let k = to.key();
+        // 移動の後の指紋があるのは、ノートの名前変更だけ。フォルダは、移動先の配下の照合が違いを見つける
+        let fp = written.get(&k)?;
+        // 更新日時が空の指紋は、移動の後の内容を読めなかった印。ディスクの内容ではないので送らない
+        // （ディスクの指紋と一致しないので、移動先の記録の照合が `modified` を送る）
+        if fp.modified.is_empty() {
+            return None;
+        }
+        let edited = match &before.fingerprint {
+            Some(old) => old != fp,
+            None => {
+                let from = before.path.key();
+                !Meta::same_content(before.meta, meta_from_fingerprint(fp, 0))
+                    || self
+                        .batch
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::Path(p) if key(p) == from))
+            }
+        };
+        if !edited {
+            return None;
+        }
+        // 移動の途中の書き換えとして、コマンドがもう知らせている
+        if changes
+            .iter()
+            .any(|c| matches!(c, VaultChange::Modified { path, .. } if path.key() == k))
+        {
+            return None;
+        }
+        // 外部が別のファイルで置き換えていれば、作成日時も違う。写しも同じ値にし、後の照合で重ねて送らない
+        let created = fs::metadata(self.real_path(&to.0))
+            .map_or_else(|_| created_of(before.meta), |m| creation_filetime(&m));
+        let entry = self.snapshot.get_mut(&k)?;
+        entry.meta = meta_from_fingerprint(fp, created);
+        Some(VaultChange::Modified {
+            path: to.clone(),
+            fingerprint: fp.clone(),
+            origin: ChangeOrigin::External,
+            created: filetime_text(created),
+        })
     }
 
     /// 自分が書いたファイルの指紋を写しに記録する（この指紋と一致する通知は無視される）。
