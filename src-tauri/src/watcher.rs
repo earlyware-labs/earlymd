@@ -1597,10 +1597,15 @@ impl Worker {
             (None, None) => {}
             (None, Some(found)) => {
                 self.add_found(found, out);
-                if is_file && self.snapshot.contains_key(&k) {
+                if is_file && self.snapshot.contains_key(&k) && !self.stale.contains_key(&k) {
                     // 写しに加えた（比べる基準が無いので内容は確かめない）：このファイルを調べ直す処理は、もう
-                    // 積まれない。ここで解かないと、未解決のキーが残り、再走査が終わらない（設計書 8.5.1）
-                    self.settled(&k);
+                    // 残っていない。ここで解かないと、未解決のキーが残り、再走査が終わらない（設計書 8.5.1）。
+                    // ゆっくりの調べ直しに処理が残っていれば、解くのはその処理に任せる（消すと、期限までに起きた
+                    // 変化を見落とす）。回数も消さない（消すと、次に読めないときの調べ直しが 200 ミリ秒後になり、
+                    // 後から届いた名前変更の組より先に旧名を照合する）
+                    if let Some(rescan) = &mut self.rescan {
+                        rescan.unresolved.remove(&k);
+                    }
                 }
             }
             (Some(old), None) => self.remove_missing(&old, out),
@@ -1611,7 +1616,7 @@ impl Worker {
             }
         }
         if !is_file {
-            // 写しにあるファイルは内容を確かめたとき（check_modified）に、無いファイルは写しに加えたとき（上）に消す
+            // ファイルは内容を確かめたとき（check_modified）に消す（写しに加えたファイルの未解決のキーは、上で解く）
             self.settled(&k);
             self.settled(&key(rel));
         }
