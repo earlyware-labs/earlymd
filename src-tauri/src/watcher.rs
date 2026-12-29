@@ -997,6 +997,9 @@ struct Worker {
     rescan: Option<Rescan>,
     #[cfg(test)]
     scan_hook: Option<ScanHook>,
+    /// 状態を読めないことにするパスのキー（テスト用。[`Worker::probe`] が失敗する）
+    #[cfg(test)]
+    probe_errors: HashSet<String>,
     /// 内容の照合のためにファイルを読んだ回数（テストで、照合の重さを数える）
     #[cfg(test)]
     fingerprint_reads: usize,
@@ -1028,6 +1031,8 @@ impl Worker {
             rescan: None,
             #[cfg(test)]
             scan_hook: None,
+            #[cfg(test)]
+            probe_errors: HashSet::new(),
             #[cfg(test)]
             fingerprint_reads: 0,
         }
@@ -1283,6 +1288,10 @@ impl Worker {
 
     /// ディスクの今の状態を、走査と同じ規則で調べる（除外する・無い・Vault の外なら None）
     fn probe(&self, rel: &str) -> io::Result<Option<Found>> {
+        #[cfg(test)]
+        if self.probe_errors.contains(&key(rel)) {
+            return Err(io::Error::other("テストで読めなくした"));
+        }
         let resolved = match self
             .vault
             .resolve(&VaultPath(rel.to_string()), PathUse::Access)
@@ -1586,7 +1595,14 @@ impl Worker {
         }
         match (old, found) {
             (None, None) => {}
-            (None, Some(found)) => self.add_found(found, out),
+            (None, Some(found)) => {
+                self.add_found(found, out);
+                if is_file && self.snapshot.contains_key(&k) {
+                    // 写しに加えた（比べる基準が無いので内容は確かめない）：このファイルを調べ直す処理は、もう
+                    // 積まれない。ここで解かないと、未解決のキーが残り、再走査が終わらない（設計書 8.5.1）
+                    self.settled(&k);
+                }
+            }
             (Some(old), None) => self.remove_missing(&old, out),
             (Some(old), Some(found)) => {
                 // 親が写しから欠けていれば戻す（親子の整合）
@@ -1595,7 +1611,7 @@ impl Worker {
             }
         }
         if !is_file {
-            // ファイルは内容を確かめたとき（check_modified）に消す
+            // 写しにあるファイルは内容を確かめたとき（check_modified）に、無いファイルは写しに加えたとき（上）に消す
             self.settled(&k);
             self.settled(&key(rel));
         }

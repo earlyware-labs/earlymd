@@ -3592,6 +3592,36 @@ fn records(list: &[(Action, &str)]) -> Raw {
     )
 }
 
+/// ゆっくりの調べ直しの中身（順は決まっていないので並べ替える）
+fn ops_text_of_stale(d: &Driven) -> Vec<String> {
+    let mut list: Vec<String> = d
+        .worker
+        .stale
+        .values()
+        .map(|op| format!("{op:?}"))
+        .collect();
+    list.sort();
+    list
+}
+
+/// 再走査の未解決のキー（並べ替える）
+fn unresolved(d: &Driven) -> Vec<String> {
+    let rescan = d.worker.rescan.as_ref().unwrap();
+    let mut keys: Vec<String> = rescan.unresolved.iter().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// 走査を終えた再走査の途中にして、未解決のキーを入れる
+fn set_unresolved(d: &mut Driven, keys: &[&str]) {
+    d.worker.rescan = Some(Rescan {
+        scanned: true,
+        failures: 0,
+        retry_at: None,
+        unresolved: keys.iter().map(|k| (*k).to_string()).collect(),
+    });
+}
+
 /// 照合がパスを読んだ順（`Gap::Reconcile`・`Gap::Rename`）を記録する
 fn log_reads(d: &Driven) -> Arc<Mutex<Vec<String>>> {
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -4453,6 +4483,92 @@ fn queue_unresolved_keys_are_settled_by_their_own_check() {
     d.worker.diff(None, vec![], &HashSet::new(), &mut out);
     assert_eq!(out.changes, [ext_removed("dir", EntryKind::Folder)]);
     assert!(left(&d).is_empty());
+}
+
+/// 写しに無いファイルの状態を上限を超えて読めず、その後に読めたら、写しに加えたときに未解決のキーと回数が
+/// 解け、記録が足されなくても `finished` が 1 回届く。内容は読まず、索引が読んだ指紋で埋まる
+#[test]
+fn queue_unresolved_new_file_is_settled_when_it_is_added() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let tx = d.tx.clone();
+    let path = sb.path("new.md");
+    d.worker.probe_errors.insert("new.md".into());
+    // 走査の間に記録が届いたので、走査の照合からは外れる
+    d.worker.scan_hook = Some(Box::new(move || {
+        fs::write(&path, "new").unwrap();
+        let _ = tx.send(Msg::Raw(change(Action::Added, "new.md")));
+        false
+    }));
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    d.pump(200);
+    let mut ms = 200;
+    for _ in 0..=MAX_RETRIES {
+        ms += 200;
+        d.tick(ms);
+    }
+    assert!(d.worker.batch.is_empty());
+    assert_eq!(ops_text_of_stale(&d), [r#"Path("new.md")"#]);
+    assert_eq!(unresolved(&d), ["new.md"]);
+    assert_eq!(d.recorder.finished(), 0);
+
+    d.worker.probe_errors.clear();
+    let reads = d.worker.fingerprint_reads;
+    d.tick(60_000);
+    let events = d.recorder.events();
+    assert_eq!(
+        changes_before_finished(&events),
+        [ext_created("new.md", EntryKind::Note)]
+    );
+    assert_eq!(d.recorder.finished(), 1, "{events:?}");
+    assert!(!d.rescanning());
+    assert!(d.worker.retries.is_empty());
+    assert_eq!(d.worker.fingerprint_reads, reads);
+    assert_eq!(d.snapshot_fp("new.md"), Some(disk_fp(&sb, "new.md")));
+    d.tick(120_000);
+    assert_eq!(d.recorder.count(), events.len());
+}
+
+/// 写しに無いファイルを、親が書き換え中なのでファイルごと後回しにしたときは、写しに入っていないのでキーは
+/// 解けない。操作の後の照合で写しに入ったときに解ける
+#[test]
+fn queue_unresolved_new_file_stays_unresolved_while_its_parent_is_busy() {
+    let sb = Sandbox::new();
+    let mut d = Driven::installed(&sb);
+    sb.write("dir/new.md", "new");
+    set_unresolved(&mut d, &["dir/new.md"]);
+    d.worker
+        .retries
+        .insert("dir/new.md".into(), MAX_RETRIES + 1);
+    let held: Arc<Mutex<Option<Operation>>> = Arc::default();
+    let (slot, shared, tx) = (
+        Arc::clone(&held),
+        Arc::clone(&d.worker.shared),
+        d.tx.clone(),
+    );
+    let fired = d.gap_once(Gap::Parent, "dir", move || {
+        *lock(&slot) = Some(begin_op(&shared, &tx, &["dir"]));
+    });
+    let deferred = d.worker.apply_ops(vec![Op::Path("dir/new.md".into())]);
+    assert!(fired.load(Ordering::SeqCst));
+    assert_eq!(ops_text(&deferred), [r#"Path("dir/new.md")"#]);
+    assert_eq!(unresolved(&d), ["dir/new.md"]);
+    assert!(d.worker.retries.contains_key("dir/new.md"));
+
+    drop(lock(&held).take());
+    d.pump(0);
+    assert!(d.worker.apply_ops(deferred).is_empty());
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_created("dir", EntryKind::Folder),
+            ext_created("dir/new.md", EntryKind::Note)
+        ]
+    );
+    assert!(unresolved(&d).is_empty());
+    assert!(d.worker.retries.is_empty());
 }
 
 /// 部分木の走査で、配下のフォルダが無くなったと確かめたときも、そのフォルダの項目・配下のキーが解ける。
