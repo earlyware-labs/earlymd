@@ -196,7 +196,7 @@ impl Opened {
 }
 
 /// 外部の操作としての移動。監視か索引がその項目を開いている間は断られることがあるので、2 秒までやり直す
-fn move_path(from: impl AsRef<std::path::Path>, to: impl AsRef<std::path::Path>) {
+pub(super) fn move_path(from: impl AsRef<std::path::Path>, to: impl AsRef<std::path::Path>) {
     let (from, to) = (from.as_ref(), to.as_ref());
     let limit = Instant::now() + Duration::from_secs(2);
     while let Err(err) = fs::rename(from, to) {
