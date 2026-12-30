@@ -102,7 +102,7 @@ use crate::ipc::events::{
 };
 use crate::ipc::types::{filetime_text, EntryKind, FileEntry, Fingerprint, VaultPath};
 use crate::ipc::IpcError;
-use crate::vault::{file_entry, is_excluded_rel, PathUse, Vault};
+use crate::vault::{file_entry, is_excluded_rel, PathUse, ScanResult, Vault};
 
 /// 通知をまとめる時間（設計書 8.5）
 pub const BATCH: Duration = Duration::from_millis(200);
@@ -804,6 +804,12 @@ fn covered(k: &str, set: &HashSet<String>) -> bool {
     false
 }
 
+/// `k` が `root` そのものか、その配下か
+fn within(k: &str, root: &str) -> bool {
+    k.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// 短い名前（8.3 形式）の形か。NTFS が自動で付ける短い名前は、`~` と数字で終わる 8 文字までの名前と、
 /// 3 文字までの拡張子からなる。同じ形の長い名前もあるので、短い名前であることの証明にはならない
 fn looks_like_short_name(name: &str) -> bool {
@@ -954,11 +960,76 @@ struct Out {
     /// 短い名前の形の記録のパス。列の処理を終えた後に、親フォルダの直下を写しと比べる
     /// （[`Worker::remove_missing_children`]）
     short_names: Vec<String>,
+    /// この回に写しから消して `removed` を入れた項目（消した項目のキー → それと配下の写し）。後ろに、これを旧名と
+    /// する名前変更の組があれば、消したことを取り消す（[`Worker::undo_split`]）
+    gone: HashMap<String, Vec<(String, Entry)>>,
+    /// `changes` のそれぞれのパスのキー（名前変更は旧名と新名）。組ごとに変更をすべて見るので、先に求めておく
+    change_keys: Vec<(String, Option<String>)>,
+    /// この回に後回しにした名前変更の組の、旧名と新名のキー
+    waiting: HashSet<String>,
 }
 
 impl Out {
     fn push(&mut self, change: VaultChange) {
+        self.change_keys.push(match &change {
+            VaultChange::Created { path, .. }
+            | VaultChange::Modified { path, .. }
+            | VaultChange::Removed { path, .. } => (path.key(), None),
+            VaultChange::Renamed { from, to, .. } => (from.key(), Some(to.key())),
+        });
         self.changes.push(change);
+    }
+
+    /// 名前変更の組を後回しにする
+    fn defer_pair(&mut self, a: &str, b: &str) {
+        self.waiting.extend([key(a), key(b)]);
+        self.deferred.push(Op::Rename(a.to_string(), b.to_string()));
+    }
+
+    /// 組の旧名 `ka` と新名 `kb` が、この回の変更で `removed` と `created` に分かれているなら、`renamed` に
+    /// 替えるときに取り除く変更の位置を返す。`added` は、新名がもう写しにあるか
+    ///
+    /// 間に旧名か新名に関わるほかの変更があれば、取り除くと並びの意味が変わるので None にする
+    fn split_pair(&self, ka: &str, kb: &str, added: bool) -> Option<HashSet<usize>> {
+        if !self.gone.contains_key(ka) {
+            return None;
+        }
+        let list = || self.changes.iter().zip(&self.change_keys);
+        let gone_at =
+            list().rposition(|(c, (k, _))| k == ka && matches!(c, VaultChange::Removed { .. }))?;
+        let added_at = if added {
+            // 前からある新名への上書きなら、この回の `created` は無い
+            Some(
+                list()
+                    .rposition(|(c, (k, _))| k == kb && matches!(c, VaultChange::Created { .. }))?,
+            )
+        } else {
+            None
+        };
+        let mut drop = HashSet::from([gone_at]);
+        for (i, (change, (first, second))) in list().enumerate() {
+            let near = |k: &str| {
+                [Some(first), second.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| within(p, k) || within(k, p))
+            };
+            if i > gone_at && near(ka) {
+                return None;
+            }
+            if added_at.is_some_and(|at| i >= at) && near(kb) {
+                // 新名と配下の追加・書き換えは、組にした後の照合がもう一度見つける
+                match change {
+                    VaultChange::Created { .. } | VaultChange::Modified { .. }
+                        if within(first, kb) =>
+                    {
+                        drop.insert(i);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(drop)
     }
 }
 
@@ -1027,6 +1098,9 @@ struct Worker {
     /// 削除か旧名の記録が届いたパス（キー → 届いた綴り）。照合のときに写しと同じフォルダが見つかっても、間に
     /// 別のフォルダに替わったかもしれない。列の処理の後に、配下を写しと比べる（[`Worker::compare_replaced`]）
     left: BTreeMap<String, String>,
+    /// まとめに入った記録のパス（キー → 削除か旧名の記録が届いたか）。1 回の照合が終わると空にする。無くなった
+    /// 項目に削除か旧名の記録がまだ無ければ、その記録はこれから届く（[`Worker::left_recorded`]）
+    recorded: HashMap<String, bool>,
     /// 走査し直している途中なら、その状態
     rescan: Option<Rescan>,
     #[cfg(test)]
@@ -1066,6 +1140,7 @@ impl Worker {
             stale: HashMap::new(),
             stale_at: None,
             left: BTreeMap::new(),
+            recorded: HashMap::new(),
             rescan: None,
             #[cfg(test)]
             scan_hook: None,
@@ -1231,6 +1306,7 @@ impl Worker {
             // 全体の走査が配下も比べるので、削除・旧名の記録の控えも要らない
             drop(self.batch.take_ops());
             self.left.clear();
+            self.recorded.clear();
             self.start_rescan(reason);
         }
         if let Some(rescan) = &self.rescan {
@@ -1315,7 +1391,14 @@ impl Worker {
         for op in ops {
             match op {
                 Op::Path(p) => {
-                    if done.insert(key(&p)) {
+                    let k = key(&p);
+                    if !done.insert(k.clone()) {
+                        continue;
+                    }
+                    if covered(&k, &out.waiting) {
+                        // 前にある組が書き換え中で後回しになった。先に照合すると、旧名を消すか新名を加えて、組を崩す
+                        out.deferred.push(Op::Path(p));
+                    } else {
                         self.reconcile(&p, &mut out);
                     }
                 }
@@ -1334,22 +1417,43 @@ impl Worker {
         }
         self.remove_missing_children(&mut out);
         self.compare_replaced(&mut out);
+        self.recorded.clear();
         self.emit(out.changes);
         out.deferred
     }
 
-    /// 削除か旧名の記録のパスを控える。記録の種類は [`Op::Path`] にすると分からなくなるので、その前に控える
+    /// 記録のパスと、削除か旧名の記録かどうかを控える。記録の種類は [`Op::Path`] にすると分からなくなるので、
+    /// その前に控える
     fn note_left(&mut self, raw: &Raw) {
         let Raw::Changes(list) = raw else {
             return;
         };
         for change in list {
-            if matches!(change.action, Action::Removed | Action::RenamedOld)
-                && !is_excluded_rel(&change.rel)
-            {
-                self.left.insert(key(&change.rel), change.rel.clone());
+            if is_excluded_rel(&change.rel) {
+                continue;
+            }
+            let k = key(&change.rel);
+            let left = matches!(change.action, Action::Removed | Action::RenamedOld);
+            *self.recorded.entry(k.clone()).or_default() |= left;
+            if left {
+                self.left.insert(k, change.rel.clone());
             }
         }
+    }
+
+    /// `k` かその上に、削除か旧名の記録がこのまとめで届いたか
+    fn left_recorded(&self, k: &str) -> bool {
+        let left = |k: &str| self.recorded.get(k) == Some(&true);
+        left(k) || ancestors(k).iter().any(|a| left(a))
+    }
+
+    /// 写しにある `k` が無くなっていたとき、名前変更の記録がこれから届くかもしれないので待つか。
+    ///
+    /// 書き換えの記録だけが届いた項目が無くなっていれば、消えたか名前が変わった記録は、まだ処理役に届いていない。
+    /// ここで `removed` を送ると、次のまとめに入る組を `renamed` にできない。待つのは 1 回だけで、次の照合で
+    /// まだ記録が無ければ消す
+    fn awaits_left_record(&self, k: &str) -> bool {
+        self.recorded.get(k) == Some(&false) && !self.left_recorded(k)
     }
 
     /// 削除か旧名の記録が届いたのに、写しにもディスクにもフォルダとしてあるパスについて、配下全体を写しと比べる。
@@ -1720,15 +1824,42 @@ impl Worker {
         meta
     }
 
-    /// `k` とその配下を写しから除く
-    fn remove_tree(&mut self, k: &str) {
-        let prefix = format!("{k}/");
-        self.snapshot
-            .retain(|key, _| key != k && !key.starts_with(&prefix));
+    /// `k` とその配下を写しから除き、除いた項目を返す
+    fn remove_tree(&mut self, k: &str) -> Vec<(String, Entry)> {
+        let gone = self.snapshot.extract_if(|key, _| within(key, k)).collect();
         // 無いと確かめたので、そのパスと配下の調べ直し（ツリーのキーを含む）も要らない
         self.settled(k);
         self.forget_pending_under(k);
         self.forget_left(k);
+        gone
+    }
+
+    /// 無くなった項目を配下ごと写しから消し、`removed` を送る。後ろにある名前変更の組のために控える
+    fn remove_gone(&mut self, entry: Entry, out: &mut Out) {
+        let k = entry.path.key();
+        let gone = self.remove_tree(&k);
+        out.push(removed(entry.path, entry.kind));
+        out.gone.insert(k, gone);
+    }
+
+    /// 組の旧名 `ka` を消したことと、新名 `kb` を加えたことを取り消し、組を照合する前の写しに戻す。`drop` は
+    /// [`Out::split_pair`] が返した変更の位置
+    ///
+    /// 照合は記録の順だが、どれも今のディスクを読む。組より前の処理（旧名を書き換えた記録、新名の親の照合など）は、
+    /// もう無い旧名を消し、もうある新名を加えてしまう。組の番で戻すと、その後はふつうの組と同じ照合になる
+    fn undo_split(&mut self, ka: &str, kb: &str, drop: &HashSet<usize>, out: &mut Out) {
+        let (changes, keys) = std::mem::take(&mut out.changes)
+            .into_iter()
+            .zip(std::mem::take(&mut out.change_keys))
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, item)| item)
+            .unzip();
+        out.changes = changes;
+        out.change_keys = keys;
+        self.snapshot.retain(|k, _| !within(k, kb));
+        self.snapshot
+            .extend(out.gone.remove(ka).unwrap_or_default());
     }
 
     /// `k` がフォルダでない（無い・ファイルになった）と確かめられたので、`k` の配下の照合（ツリーのキー）と、
@@ -1987,6 +2118,9 @@ impl Worker {
                     }
                 }
             }
+            (Some(old), None) if self.awaits_left_record(&k) => {
+                out.deferred.push(Op::Path(old.path.0));
+            }
             (Some(old), None) => self.remove_missing(&old, out),
             (Some(old), Some(found)) => {
                 // 親が写しから欠けていれば戻す（親子の整合）
@@ -2025,9 +2159,54 @@ impl Worker {
         }
     }
 
+    /// 名前を変えたフォルダ（旧名のキー `from`、新名 `rel`）の配下を照合する
+    ///
+    /// 無くなった子に、削除か旧名の記録がまだ届いていなければ、その記録は次のまとめに入る。子の名前変更かもしれない
+    /// ので、配下の照合を次の回の列の後（[`Op::Replaced`]）に回し、組を先に照合する。待つのは 1 回だけである
+    fn diff_renamed(&mut self, from: &str, rel: &str, out: &mut Out) {
+        let k = key(rel);
+        let scan = self.vault.scan_under(rel);
+        // 読めなかったときの扱いは、配下の照合に任せる
+        let Some(done) = scan.as_ref().ok().filter(|s| s.unreadable.is_empty()) else {
+            return self.diff_scanned(rel, scan, out);
+        };
+        let present: HashSet<String> = done.entries.iter().map(|e| e.path.key()).collect();
+        let awaited = self.snapshot.keys().any(|child| {
+            child.strip_prefix(k.as_str()).is_some_and(|rest| {
+                rest.starts_with('/')
+                    && !present.contains(child)
+                    && !self.left_recorded(child)
+                    && !self.left_recorded_under(from, rest)
+            })
+        });
+        if awaited {
+            out.deferred.push(Op::Replaced(rel.to_string()));
+        } else {
+            // 走査し直すと、その間に起きた変化を記録の無いまま照合する。確かめた走査の結果を使う
+            self.diff_scanned(rel, scan, out);
+        }
+    }
+
+    /// 名前を変える前のパス（旧名のキー `from` と、その下の `rest`）で、子の削除か旧名の記録が届いたか。
+    /// `from` そのものの記録は、フォルダの名前変更なので数えない
+    fn left_recorded_under(&self, from: &str, rest: &str) -> bool {
+        let child = format!("{from}{rest}");
+        let mut paths = ancestors(&child);
+        paths.push(child);
+        paths
+            .iter()
+            .any(|p| p.len() > from.len() && self.recorded.get(p) == Some(&true))
+    }
+
     /// フォルダの配下を走査して写しと照合する
     fn diff_subtree(&mut self, rel: &str, out: &mut Out) {
-        match self.vault.scan_under(rel) {
+        let scan = self.vault.scan_under(rel);
+        self.diff_scanned(rel, scan, out);
+    }
+
+    /// [`Worker::diff_subtree`] の、走査を終えた後
+    fn diff_scanned(&mut self, rel: &str, scan: io::Result<ScanResult>, out: &mut Out) {
+        match scan {
             Ok(scan) => {
                 // 読めなかったフォルダの配下は消したことにしない（写しを保ち、調べ直す）
                 if self.retry_unreadable(rel, &scan.unreadable, out) {
@@ -2125,14 +2304,11 @@ impl Worker {
                 continue;
             };
             if matches!(self.probe(&ancestor), Ok(None)) && !self.busy(&ancestor) {
-                self.remove_tree(&ak);
-                out.push(removed(parent.path, parent.kind));
+                self.remove_gone(parent, out);
                 return;
             }
         }
-        self.remove_tree(&old.path.key());
-        self.settled(&old.path.key());
-        out.push(removed(old.path.clone(), old.kind));
+        self.remove_gone(old.clone(), out);
     }
 
     /// 写しにもディスクにもある：種類・綴り・内容を比べる
@@ -2215,6 +2391,9 @@ impl Worker {
                     });
                 }
             }
+            Ok(None) if self.awaits_left_record(&k) => {
+                out.deferred.push(Op::Path(entry.path.0));
+            }
             Ok(None) => self.remove_missing(&entry, out),
             Err(err) => {
                 // 書き込み中で開けない、など。少し後に調べ直す
@@ -2234,12 +2413,11 @@ impl Worker {
             (false, false) => {}
         }
         if self.busy(a) || self.busy(b) {
-            out.deferred.push(Op::Rename(a.to_string(), b.to_string()));
-            return;
+            return out.defer_pair(a, b);
         }
         self.gap(Gap::Rename, b);
         let (ka, kb) = (key(a), key(b));
-        let old = self.snapshot.get(&ka).cloned();
+        let known = self.snapshot.get(&ka).cloned();
         let found_b = match self.probe(b) {
             Ok(found) => found,
             Err(err) => {
@@ -2253,22 +2431,34 @@ impl Worker {
             || self.busy(b)
             || found_b.as_ref().is_some_and(|f| self.busy(&f.entry.path.0))
         {
-            out.deferred.push(Op::Rename(a.to_string(), b.to_string()));
-            return;
+            return out.defer_pair(a, b);
         }
-        if let (Some(old), Some(found)) = (&old, &found_b) {
+        if let (Some(old), Some(found)) = (&known, &found_b) {
             if old.path.0 == found.entry.path.0 {
                 // 写しはもうこの綴り（アプリの大文字・小文字だけの名前変更を当てはめた後に、保留していた
                 // 同じ名前変更の記録が届いた）。名前は変わっていないので、内容だけを照合する
                 return self.reconcile(b, out);
             }
         }
+        // 旧名が写しに無くても、同じ回の前の処理が消したものなら、消す前の項目で組にする
+        let mut split = None;
+        let old = known.or_else(|| {
+            let kf = found_b.as_ref()?.entry.path.key();
+            let drop = out.split_pair(&ka, &kf, self.snapshot.contains_key(&kf))?;
+            split = Some(drop);
+            let gone = out.gone.get(&ka)?;
+            gone.iter().find(|(k, _)| *k == ka).map(|(_, e)| e.clone())
+        });
         if let (Some(old), Some(found)) = (old, found_b) {
-            let target_free = ka == kb || !self.snapshot.contains_key(&found.entry.path.key());
+            let kf = found.entry.path.key();
+            let target_free = ka == kb || split.is_some() || !self.snapshot.contains_key(&kf);
             let parents_known = ancestors(&found.entry.path.0)
                 .iter()
                 .all(|p| self.snapshot.contains_key(&key(p)));
             if a_gone && target_free && parents_known && old.kind == found.entry.kind {
+                if let Some(drop) = split {
+                    self.undo_split(&ka, &kf, &drop, out);
+                }
                 let from = old.path.clone();
                 self.move_tree(&from, &found.entry.path);
                 out.push(VaultChange::Renamed {
@@ -2279,7 +2469,7 @@ impl Worker {
                 });
                 if found.entry.kind == EntryKind::Folder {
                     // 移す前後に配下が変わっていてもよいよう、配下を照合する
-                    self.diff_subtree(&found.entry.path.0, out);
+                    self.diff_renamed(&ka, &found.entry.path.0, out);
                 } else {
                     self.check_modified(&found, out);
                 }
@@ -2331,8 +2521,7 @@ impl Worker {
                 out.deferred.push(Op::Tree(entry.path.0.clone()));
                 continue;
             }
-            self.remove_tree(&k);
-            out.push(removed(entry.path, entry.kind));
+            self.remove_gone(entry, out);
         }
 
         // 2. 増えたもの・綴りや内容が変わったもの（走査の順は親が先）
@@ -2710,7 +2899,9 @@ impl Worker {
                 };
                 self.record_fingerprint(path, fp, out);
             }
-            VaultChange::Removed { path, .. } => self.remove_tree(&path.key()),
+            VaultChange::Removed { path, .. } => {
+                self.remove_tree(&path.key());
+            }
             VaultChange::Renamed { from, to, kind, .. } => {
                 // フォルダの移動先の配下は、この後の照合（[`Worker::finish`] が積む `Tree`）が比べる。ここで消すと、
                 // 動かした項目と同じパスの `removed` を送り、画面がもう付け替えたタブを消失として扱う

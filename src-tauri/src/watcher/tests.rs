@@ -4288,6 +4288,7 @@ fn queue_rename_is_followed_by_the_contents_of_the_new_path() {
     sb.write("moved/new.md", "n");
     d.send(renamed_pair("a.md", "b.md"), 0);
     d.send(renamed_pair("dir", "moved"), 0);
+    d.send(change(Action::Removed, "moved/gone.md"), 0);
     d.tick(200);
     assert_eq!(
         d.recorder.changes(),
@@ -5160,6 +5161,10 @@ fn short_name_record_with_a_pending_record_of_the_parent() {
         }
         d.pump(210);
         d.tick(500);
+        if parent_renamed {
+            // 消えたノートの記録は長い名前で届いていないので、配下の照合は 1 回待つ
+            d.tick(700);
+        }
         let expected = if parent_renamed {
             vec![
                 renamed("dir", "new", EntryKind::Folder, ChangeOrigin::External),
@@ -5993,6 +5998,344 @@ fn reserved_key_waits_until_it_can_be_read() {
     let at = d.worker.stale_at.unwrap();
     d.worker.tick(at);
     assert_eq!(d.recorder.finished(), 1);
+}
+
+// ───────────── 名前変更が removed と created に分かれないこと（WX6） ─────────────
+
+/// 照合の前の一覧に、届いた通知を当てはめると、ディスクの一覧になる
+fn assert_replay_is_actual(entries: &[FileEntry], d: &Driven) {
+    assert_eq!(Model::replay(entries, &d.recorder), actual(&d.vault));
+    assert_snapshot_is_actual(d);
+}
+
+/// ノートを書き換えた記録と名前を変えた記録が同じまとめに入っても、`renamed` を送る。内容が変わっていれば、
+/// 新名の `modified` が続く
+#[test]
+fn edit_then_rename_in_one_batch_is_a_rename() {
+    for edited in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("a.md", "v0");
+        let mut d = Driven::installed(&sb);
+        let entries = snapshot_entries(&d);
+        if edited {
+            sb.write("a.md", "v1-external-edit");
+        }
+        fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+        d.send(change(Action::Modified, "a.md"), 0);
+        d.send(renamed_pair("a.md", "b.md"), 10);
+        d.tick(200);
+        let mut expected = vec![renamed(
+            "a.md",
+            "b.md",
+            EntryKind::Note,
+            ChangeOrigin::External,
+        )];
+        if edited {
+            expected.push(ext_modified(&sb, "b.md"));
+        }
+        assert_eq!(d.recorder.changes(), expected, "{edited}");
+        assert_replay_is_actual(&entries, &d);
+        assert!(d.worker.batch.is_empty());
+    }
+}
+
+/// フォルダの名前を変えた記録と、中のノートの名前を変えた記録が同じまとめに入っても、どちらも `renamed` を送る
+#[test]
+fn folder_rename_then_child_rename_in_one_batch_are_renames() {
+    for edited in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("D/a.md", "a");
+        sb.write("D/gone.md", "g");
+        let mut d = Driven::installed(&sb);
+        let entries = snapshot_entries(&d);
+        fs::rename(sb.path("D"), sb.path("E")).unwrap();
+        fs::remove_file(sb.path("E/gone.md")).unwrap();
+        fs::rename(sb.path("E/a.md"), sb.path("E/f.md")).unwrap();
+        if edited {
+            sb.write("E/f.md", "edited");
+        }
+        d.send(renamed_pair("D", "E"), 0);
+        d.send(change(Action::Removed, "E/gone.md"), 5);
+        d.send(renamed_pair("E/a.md", "E/f.md"), 10);
+        d.tick(200);
+        let mut expected = vec![
+            renamed("D", "E", EntryKind::Folder, ChangeOrigin::External),
+            ext_removed("E/gone.md", EntryKind::Note),
+            renamed("E/a.md", "E/f.md", EntryKind::Note, ChangeOrigin::External),
+        ];
+        if edited {
+            expected.push(ext_modified(&sb, "E/f.md"));
+        }
+        assert_eq!(d.recorder.changes(), expected, "{edited}");
+        assert_replay_is_actual(&entries, &d);
+    }
+}
+
+/// 中のノートを書き換えた記録と、フォルダの名前を変えた記録が同じまとめに入っても、フォルダの `renamed` を送る。
+/// 配下の追加・削除・書き換えは、新しいパスで届く
+#[test]
+fn child_edit_then_folder_rename_in_one_batch_is_a_rename() {
+    let sb = Sandbox::new();
+    sb.write("D/x.md", "v0");
+    sb.write("D/gone.md", "g");
+    sb.write("D/sub/keep.md", "k");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    sb.write("D/x.md", "v1-external-edit");
+    sb.write("D/new.md", "n");
+    fs::remove_file(sb.path("D/gone.md")).unwrap();
+    fs::rename(sb.path("D"), sb.path("E")).unwrap();
+    d.send(change(Action::Modified, "D/x.md"), 0);
+    d.send(change(Action::Added, "D/new.md"), 5);
+    d.send(change(Action::Removed, "D/gone.md"), 5);
+    d.send(renamed_pair("D", "E"), 10);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("D", "E", EntryKind::Folder, ChangeOrigin::External),
+            ext_removed("E/gone.md", EntryKind::Note),
+            ext_created("E/new.md", EntryKind::Note),
+            ext_modified(&sb, "E/x.md"),
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
+/// 中のノートの書き換え、フォルダの名前変更、中のノートの名前変更が同じまとめに続いても、どちらも `renamed` を送る
+#[test]
+fn child_edit_folder_rename_and_child_rename_in_one_batch() {
+    let sb = Sandbox::new();
+    sb.write("D/x.md", "v0");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    sb.write("D/x.md", "v1-external-edit");
+    fs::rename(sb.path("D"), sb.path("E")).unwrap();
+    fs::rename(sb.path("E/x.md"), sb.path("E/y.md")).unwrap();
+    d.send(change(Action::Modified, "D/x.md"), 0);
+    d.send(renamed_pair("D", "E"), 10);
+    d.send(renamed_pair("E/x.md", "E/y.md"), 20);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("D", "E", EntryKind::Folder, ChangeOrigin::External),
+            renamed("E/x.md", "E/y.md", EntryKind::Note, ChangeOrigin::External),
+            ext_modified(&sb, "E/y.md"),
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
+/// 新しいフォルダの照合が新名を先に加えても、組にする。フォルダの `created` は `renamed` より前に残る
+#[test]
+fn rename_into_a_new_folder_after_an_edit_is_a_rename() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    fs::create_dir(sb.path("D")).unwrap();
+    fs::rename(sb.path("a.md"), sb.path("D/a.md")).unwrap();
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.send(change(Action::Added, "D"), 10);
+    d.send(renamed_pair("a.md", "D/a.md"), 20);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_created("D", EntryKind::Folder),
+            renamed("a.md", "D/a.md", EntryKind::Note, ChangeOrigin::External),
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
+/// 前からある名前へ上書きする名前変更は、書き換えの記録が前にあっても無くても `renamed` にしない
+#[test]
+fn edit_then_rename_onto_a_known_note_is_not_a_rename() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    sb.write("b.md", "b");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.send(renamed_pair("a.md", "b.md"), 10);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_removed("a.md", EntryKind::Note),
+            ext_modified(&sb, "b.md")
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
+/// 旧名の `removed` が、親フォルダの `removed` にまとまっていれば、組にしない（親だけを取り消せない）
+#[test]
+fn rename_out_of_a_removed_folder_stays_split() {
+    let sb = Sandbox::new();
+    sb.write("D/x.md", "x");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    fs::rename(sb.path("D/x.md"), sb.path("out.md")).unwrap();
+    fs::remove_dir(sb.path("D")).unwrap();
+    d.send(change(Action::Modified, "D/x.md"), 0);
+    d.send(renamed_pair("D/x.md", "out.md"), 10);
+    d.send(change(Action::Removed, "D"), 20);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_removed("D", EntryKind::Folder),
+            ext_created("out.md", EntryKind::Note)
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
+/// 書き換え中で組を後回しにしたら、同じ回の後ろにある、旧名・新名・その配下の `Path` も後回しにする。
+/// ほかのパスは待たせない
+#[test]
+fn records_after_a_deferred_pair_wait_for_it() {
+    for (busy, folder) in [("a", false), ("b", false), ("a", true), ("b", true)] {
+        let sb = Sandbox::new();
+        let kind = if folder {
+            sb.write("a/x.md", "v0");
+            EntryKind::Folder
+        } else {
+            sb.write("a", "v0");
+            EntryKind::File
+        };
+        sb.write("other.md", "o");
+        let mut d = Driven::installed(&sb);
+        let entries = snapshot_entries(&d);
+        fs::rename(sb.path("a"), sb.path("b")).unwrap();
+        let edited = if folder { "b/x.md" } else { "b" };
+        sb.write(edited, "v1-external-edit");
+        sb.write("other.md", "o-edited");
+        let op = d.begin(&[busy]);
+        d.send(renamed_pair("a", "b"), 0);
+        d.send(change(Action::Modified, "a"), 10);
+        d.send(change(Action::Modified, edited), 10);
+        d.send(change(Action::Modified, "other.md"), 20);
+        d.tick(200);
+        assert_eq!(d.recorder.changes(), [ext_modified(&sb, "other.md")]);
+        drop(op);
+        d.pump(210);
+        d.recorder.clear();
+        d.tick(400);
+        assert_eq!(
+            d.recorder.changes(),
+            [
+                renamed("a", "b", kind, ChangeOrigin::External),
+                ext_modified(&sb, edited),
+            ],
+            "{busy} {folder}"
+        );
+        assert_replay_is_actual(&entries, &d);
+        assert!(d.worker.batch.is_empty());
+    }
+}
+
+/// 書き換えの記録だけが届いた項目が無くなっていれば、名前変更の記録を 1 回だけ待つ。次のまとめに組が届けば
+/// `renamed` を、何も届かなければ `removed` を送る
+#[test]
+fn missing_item_waits_once_for_its_rename_record() {
+    for (from, to, note, kind) in [
+        ("a.md", "b.md", "a.md", EntryKind::Note),
+        ("D", "E", "D/x.md", EntryKind::Folder),
+    ] {
+        for arrives in [true, false] {
+            let sb = Sandbox::new();
+            sb.write(note, "v0");
+            let mut d = Driven::installed(&sb);
+            let entries = snapshot_entries(&d);
+            sb.write(note, "v1-external-edit");
+            fs::rename(sb.path(from), sb.path(to)).unwrap();
+            d.send(change(Action::Modified, note), 0);
+            d.tick(200);
+            assert_eq!(d.recorder.changes(), [], "{from} {arrives}");
+            if arrives {
+                d.send(renamed_pair(from, to), 210);
+            }
+            d.tick(400);
+            if arrives {
+                assert_eq!(
+                    d.recorder.changes(),
+                    [
+                        renamed(from, to, kind, ChangeOrigin::External),
+                        ext_modified(&sb, &note.replacen(from, to, 1)),
+                    ]
+                );
+                assert_replay_is_actual(&entries, &d);
+            } else {
+                assert_eq!(d.recorder.changes(), [ext_removed(from, kind)]);
+            }
+            assert!(d.worker.batch.is_empty());
+        }
+    }
+}
+
+/// フォルダの名前を変えた後、無くなった子の記録がまだ届いていなければ、配下の照合を 1 回だけ待つ
+#[test]
+fn renamed_folder_waits_once_for_the_records_of_its_children() {
+    for arrives in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("D/a.md", "a");
+        let mut d = Driven::installed(&sb);
+        let entries = snapshot_entries(&d);
+        fs::rename(sb.path("D"), sb.path("E")).unwrap();
+        fs::rename(sb.path("E/a.md"), sb.path("E/f.md")).unwrap();
+        let ext = ChangeOrigin::External;
+        let mut expected = vec![renamed("D", "E", EntryKind::Folder, ext)];
+        d.send(renamed_pair("D", "E"), 0);
+        d.tick(200);
+        assert_eq!(d.recorder.changes(), expected);
+        if arrives {
+            d.send(renamed_pair("E/a.md", "E/f.md"), 210);
+            expected.push(renamed("E/a.md", "E/f.md", EntryKind::Note, ext));
+        } else {
+            expected.push(ext_removed("E/a.md", EntryKind::Note));
+            expected.push(ext_created("E/f.md", EntryKind::Note));
+        }
+        d.tick(400);
+        assert_eq!(d.recorder.changes(), expected, "{arrives}");
+        assert_replay_is_actual(&entries, &d);
+        assert!(d.worker.batch.is_empty());
+    }
+}
+
+/// 本物の監視で、書き換えと名前変更を続けて行っても、名前変更が `renamed` で届く
+#[cfg(windows)]
+#[test]
+fn renames_next_to_other_changes_are_reported_as_renames() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "v0");
+    sb.write("D/a.md", "a");
+    sb.write("F/x.md", "v0");
+    let (vault, watchers, recorder, entries) = open_watched(&sb, Options::default());
+    sb.write("a.md", "v1-external-edit");
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    fs::rename(sb.path("D"), sb.path("E")).unwrap();
+    fs::rename(sb.path("E/a.md"), sb.path("E/f.md")).unwrap();
+    sb.write("F/x.md", "v1-external-edit");
+    fs::rename(sb.path("F"), sb.path("G")).unwrap();
+    settle_idle(&watchers, &recorder);
+    let changes = recorder.changes();
+    for (from, to, kind) in [
+        ("a.md", "b.md", EntryKind::Note),
+        ("D", "E", EntryKind::Folder),
+        ("E/a.md", "E/f.md", EntryKind::Note),
+        ("F", "G", EntryKind::Folder),
+    ] {
+        assert!(
+            changes.contains(&renamed(from, to, kind, ChangeOrigin::External)),
+            "{from} -> {to}: {changes:?}"
+        );
+    }
+    assert_eq!(Model::replay(&entries, &recorder), actual(&vault));
 }
 
 // WX1F：本物の監視での再現の試験（どれも `#[ignore]`）

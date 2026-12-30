@@ -640,7 +640,7 @@ fn repro_edit_child_then_rename_folder() {
             rig.sb.write("D/x.md", "v1-external-edit");
             sleep_us(trial.delay_us);
             rig.mark("外部：D -> E");
-            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            rescan::move_path(rig.sb.path("D"), rig.sb.path("E"));
             finish_by_rename(&rig, "D", "E")
         },
     );
@@ -666,6 +666,76 @@ fn repro_rename_at_the_batch_boundary() {
             rig.mark("外部：a.md -> b.md");
             fs::rename(rig.sb.path("a.md"), rig.sb.path("b.md")).unwrap();
             finish_by_rename(&rig, "a.md", "b.md")
+        },
+    );
+}
+
+/// 書き換えの記録が照合される時刻の前後に、そのノートの名前を変える。名前変更の記録は、書き換えの照合より後に届く
+/// ことがある
+#[test]
+#[ignore = "WX6：本物の監視で再現を試す"]
+fn repro_edit_then_rename_note_at_the_batch_boundary() {
+    run_trials(
+        "組の境目：ノートを書き換え、その照合の時刻の前後に名前を変える（外部の操作だけ）",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("a.md", "v0");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：a.md を書き換える");
+            rig.sb.write("a.md", "v1-external-edit");
+            sleep_us(trial.delay_us);
+            rig.mark("外部：a.md -> b.md");
+            fs::rename(rig.sb.path("a.md"), rig.sb.path("b.md")).unwrap();
+            finish_by_rename(&rig, "a.md", "b.md")
+        },
+    );
+}
+
+/// フォルダの名前変更が照合される時刻の前後に、中のノートの名前を変える
+#[test]
+#[ignore = "WX6：本物の監視で再現を試す"]
+fn repro_rename_folder_then_child_at_the_batch_boundary() {
+    run_trials(
+        "組の境目：フォルダの名前を変え、その照合の時刻の前後に中のノートの名前を変える（外部の操作だけ）",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "v0");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D -> E");
+            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.mark("外部：E/a.md -> E/f.md");
+            fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+            finish_by_rename(&rig, "E/a.md", "E/f.md")
+        },
+    );
+}
+
+/// 中のノートの書き換えが照合される時刻の前後に、フォルダの名前を変える
+#[test]
+#[ignore = "WX6：本物の監視で再現を試す"]
+fn repro_edit_child_then_rename_folder_at_the_batch_boundary() {
+    run_trials(
+        "組の境目：中のノートを書き換え、その照合の時刻の前後にフォルダの名前を変える（外部の操作だけ）",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/x.md", "v0");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D/x.md を書き換える");
+            rig.sb.write("D/x.md", "v1-external-edit");
+            sleep_us(trial.delay_us);
+            rig.mark("外部：D -> E");
+            rescan::move_path(rig.sb.path("D"), rig.sb.path("E"));
+            finish_by_rename(&rig, "D", "E")
         },
     );
 }
