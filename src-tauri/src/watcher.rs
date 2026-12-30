@@ -964,9 +964,9 @@ struct Out {
     /// する名前変更の組があれば、消したことを取り消す（[`Worker::undo_split`]）
     gone: HashMap<String, Vec<(String, Entry)>>,
     /// パスのキー → それを直接変えた `changes` の位置（名前変更は旧名と新名の両方）
-    at: HashMap<String, Vec<usize>>,
-    /// パスのキー → それか配下を変えた `changes` の位置。組ごとに変更をすべて見ないように、先に引けるようにする
-    under: HashMap<String, Vec<usize>>,
+    ///
+    /// 組ごとに変更をすべて見ないように、先に引けるようにする。キーの順に並ぶので、配下は範囲で引ける
+    at: BTreeMap<String, Vec<usize>>,
     /// この回に後回しにした名前変更の組の、旧名と新名のキー
     waiting: HashSet<String>,
     /// `changes` のうち、取り消したものの位置。組ごとに詰め直さず、送るときに除く
@@ -983,10 +983,6 @@ impl Out {
             VaultChange::Renamed { from, to, .. } => vec![from.key(), to.key()],
         };
         for k in keys {
-            for ancestor in ancestors(&k) {
-                self.under.entry(ancestor).or_default().push(i);
-            }
-            self.under.entry(k.clone()).or_default().push(i);
             self.at.entry(k).or_default().push(i);
         }
         self.changes.push(change);
@@ -1021,8 +1017,11 @@ impl Out {
         let near = |k: &str| -> Vec<usize> {
             let above = ancestors(k);
             let above = above.iter().filter_map(|a| self.at.get(a));
+            // 配下のキーは `k/` で始まる。`0` は `/` の次の文字である
+            let below = self.at.range(format!("{k}/")..format!("{k}0"));
             above
-                .chain(self.under.get(k))
+                .chain(self.at.get(k))
+                .chain(below.map(|(_, at)| at))
                 .flatten()
                 .copied()
                 .filter(|i| live(i))

@@ -6384,6 +6384,40 @@ fn case_only_renamed_folder_waits_for_the_records_of_its_children() {
     }
 }
 
+/// 組を戻せるかは、旧名と新名の、上と配下の変更だけで決まる。名前の頭が同じだけの項目の変更は関係しない
+#[test]
+fn split_pair_looks_only_at_changes_above_and_below_the_pair() {
+    let folder = |path: &str| ext_created(path, EntryKind::Folder);
+    let note = |path: &str| ext_created(path, EntryKind::Note);
+    let split = |changes: Vec<VaultChange>, added: bool| {
+        let mut out = Out::default();
+        out.gone.insert("p/a".into(), Vec::new());
+        for change in changes {
+            out.push(change);
+        }
+        out.split_pair("p/a", "q/b", added)
+    };
+    let gone = || ext_removed("p/a", EntryKind::Folder);
+    // 旧名の後ろに、頭が同じだけの項目（`/` の前と後ろの文字）の変更がある
+    let near_names = vec![gone(), note("p/a-x.md"), note("p/a.md"), note("p/a0.md")];
+    assert_eq!(split(near_names, false), Some(HashSet::from([0])));
+    // 旧名の配下か上の変更があれば戻さない
+    assert_eq!(split(vec![gone(), note("p/a/x/y.md")], false), None);
+    assert_eq!(split(vec![gone(), folder("p")], false), None);
+    // 新名は、配下の追加ごと取り除く
+    let added = vec![
+        folder("q/b"),
+        note("q/b/x/y.md"),
+        note("q/b0.md"),
+        gone(),
+        note("q/b/z.md"),
+    ];
+    assert_eq!(split(added, true), Some(HashSet::from([0, 1, 3, 4])));
+    // 新名の配下に、追加と書き換えのほかの変更があれば戻さない
+    let left = ext_removed("q/b/x.md", EntryKind::Note);
+    assert_eq!(split(vec![folder("q/b"), left, gone()], true), None);
+}
+
 /// 前の処理が旧名を消した後で、組が書き換え中になって後回しになっても、`removed` を送らず、次の回に `renamed` を送る
 #[test]
 fn split_pair_is_restored_when_it_is_deferred() {
