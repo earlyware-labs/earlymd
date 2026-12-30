@@ -967,6 +967,8 @@ struct Out {
     change_keys: Vec<(String, Option<String>)>,
     /// この回に後回しにした名前変更の組の、旧名と新名のキー
     waiting: HashSet<String>,
+    /// `changes` のうち、取り消したものの位置。組ごとに詰め直さず、送るときに除く
+    dropped: HashSet<usize>,
 }
 
 impl Out {
@@ -980,10 +982,15 @@ impl Out {
         self.changes.push(change);
     }
 
-    /// 名前変更の組を後回しにする
-    fn defer_pair(&mut self, a: &str, b: &str) {
-        self.waiting.extend([key(a), key(b)]);
-        self.deferred.push(Op::Rename(a.to_string(), b.to_string()));
+    /// 送る変更（取り消したものを除く）を取り出す
+    fn take_changes(&mut self) -> Vec<VaultChange> {
+        let dropped = std::mem::take(&mut self.dropped);
+        std::mem::take(&mut self.changes)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !dropped.contains(i))
+            .map(|(_, change)| change)
+            .collect()
     }
 
     /// 組の旧名 `ka` と新名 `kb` が、この回の変更で `removed` と `created` に分かれているなら、`renamed` に
@@ -997,6 +1004,9 @@ impl Out {
         let list = || self.changes.iter().zip(&self.change_keys);
         let gone_at =
             list().rposition(|(c, (k, _))| k == ka && matches!(c, VaultChange::Removed { .. }))?;
+        if self.dropped.contains(&gone_at) {
+            return None;
+        }
         let added_at = if added {
             // 前からある新名への上書きなら、この回の `created` は無い
             Some(
@@ -1007,7 +1017,11 @@ impl Out {
             None
         };
         let mut drop = HashSet::from([gone_at]);
-        for (i, (change, (first, second))) in list().enumerate() {
+        let start = added_at.map_or(gone_at, |at| at.min(gone_at));
+        for (i, (change, (first, second))) in list().enumerate().skip(start) {
+            if self.dropped.contains(&i) {
+                continue;
+            }
             let near = |k: &str| {
                 [Some(first), second.as_ref()]
                     .into_iter()
@@ -1101,6 +1115,10 @@ struct Worker {
     /// まとめに入った記録のパス（キー → 削除か旧名の記録が届いたか）。1 回の照合が終わると空にする。無くなった
     /// 項目に削除か旧名の記録がまだ無ければ、その記録はこれから届く（[`Worker::left_recorded`]）
     recorded: HashMap<String, bool>,
+    /// この回に、記録を待つために後回しにした項目のキー（[`Worker::awaits_left_record`]）
+    waited: HashSet<String>,
+    /// 前の回の `waited`。ここにある項目は、もう待たない
+    waited_before: HashSet<String>,
     /// 走査し直している途中なら、その状態
     rescan: Option<Rescan>,
     #[cfg(test)]
@@ -1141,6 +1159,8 @@ impl Worker {
             stale_at: None,
             left: BTreeMap::new(),
             recorded: HashMap::new(),
+            waited: HashSet::new(),
+            waited_before: HashSet::new(),
             rescan: None,
             #[cfg(test)]
             scan_hook: None,
@@ -1418,7 +1438,9 @@ impl Worker {
         self.remove_missing_children(&mut out);
         self.compare_replaced(&mut out);
         self.recorded.clear();
-        self.emit(out.changes);
+        self.waited_before = std::mem::take(&mut self.waited);
+        let changes = out.take_changes();
+        self.emit(changes);
         out.deferred
     }
 
@@ -1452,8 +1474,17 @@ impl Worker {
     /// 書き換えの記録だけが届いた項目が無くなっていれば、消えたか名前が変わった記録は、まだ処理役に届いていない。
     /// ここで `removed` を送ると、次のまとめに入る組を `renamed` にできない。待つのは 1 回だけで、次の照合で
     /// まだ記録が無ければ消す
-    fn awaits_left_record(&self, k: &str) -> bool {
-        self.recorded.get(k) == Some(&false) && !self.left_recorded(k)
+    ///
+    /// `vanished` は、この照合の中で一度は見つかったのに、内容を読むときに無かったか。そのときは、書き換えの記録が
+    /// 無くても待つ（名前を変えたフォルダの配下の照合など）
+    fn awaits_left_record(&mut self, k: &str, vanished: bool) -> bool {
+        let edited = self.recorded.get(k) == Some(&false);
+        let waits =
+            (edited || vanished) && !self.left_recorded(k) && !self.waited_before.contains(k);
+        if waits {
+            self.waited.insert(k.to_string());
+        }
+        waits
     }
 
     /// 削除か旧名の記録が届いたのに、写しにもディスクにもフォルダとしてあるパスについて、配下全体を写しと比べる。
@@ -1842,22 +1873,28 @@ impl Worker {
         out.gone.insert(k, gone);
     }
 
+    /// 名前変更の組を後回しにする。同じ回の前の処理が組を崩していれば、送る前に戻す（控えは次の回に持ち越さない）
+    fn defer_pair(&mut self, a: &str, b: &str, out: &mut Out) {
+        let (ka, kb) = (key(a), key(b));
+        if !self.snapshot.contains_key(&ka) {
+            if let Some(drop) = out.split_pair(&ka, &kb, self.snapshot.contains_key(&kb)) {
+                self.undo_split(&ka, &kb, drop, out);
+            }
+        }
+        out.waiting.extend([ka, kb]);
+        out.deferred.push(Op::Rename(a.to_string(), b.to_string()));
+    }
+
     /// 組の旧名 `ka` を消したことと、新名 `kb` を加えたことを取り消し、組を照合する前の写しに戻す。`drop` は
     /// [`Out::split_pair`] が返した変更の位置
     ///
     /// 照合は記録の順だが、どれも今のディスクを読む。組より前の処理（旧名を書き換えた記録、新名の親の照合など）は、
     /// もう無い旧名を消し、もうある新名を加えてしまう。組の番で戻すと、その後はふつうの組と同じ照合になる
-    fn undo_split(&mut self, ka: &str, kb: &str, drop: &HashSet<usize>, out: &mut Out) {
-        let (changes, keys) = std::mem::take(&mut out.changes)
-            .into_iter()
-            .zip(std::mem::take(&mut out.change_keys))
-            .enumerate()
-            .filter(|(i, _)| !drop.contains(i))
-            .map(|(_, item)| item)
-            .unzip();
-        out.changes = changes;
-        out.change_keys = keys;
-        self.snapshot.retain(|k, _| !within(k, kb));
+    fn undo_split(&mut self, ka: &str, kb: &str, drop: HashSet<usize>, out: &mut Out) {
+        out.dropped.extend(drop);
+        if self.snapshot.contains_key(kb) {
+            self.snapshot.retain(|k, _| !within(k, kb));
+        }
         self.snapshot
             .extend(out.gone.remove(ka).unwrap_or_default());
     }
@@ -2088,6 +2125,17 @@ impl Worker {
             out.deferred.push(Op::Path(rel.to_string()));
             return;
         }
+        let kr = key(rel);
+        if k != kr
+            && self.snapshot.contains_key(&kr)
+            && !rel.split('/').any(looks_like_short_name)
+            && self.awaits_left_record(&kr, true)
+        {
+            // 写しにある名前を調べたのに、別の名前の実体が見つかった：調べている間に名前が変わった。新しい名前を
+            // 加えると、これから届く組を崩すので、記録を待つ（短い名前の形なら、長い名前に揃っただけかもしれない）
+            out.deferred.push(Op::Path(rel.to_string()));
+            return;
+        }
         let by_short_name =
             !self.snapshot.contains_key(&key(rel)) && rel.split('/').any(looks_like_short_name);
         if by_short_name {
@@ -2118,7 +2166,7 @@ impl Worker {
                     }
                 }
             }
-            (Some(old), None) if self.awaits_left_record(&k) => {
+            (Some(old), None) if self.awaits_left_record(&k, false) => {
                 out.deferred.push(Op::Path(old.path.0));
             }
             (Some(old), None) => self.remove_missing(&old, out),
@@ -2391,7 +2439,7 @@ impl Worker {
                     });
                 }
             }
-            Ok(None) if self.awaits_left_record(&k) => {
+            Ok(None) if self.awaits_left_record(&k, true) => {
                 out.deferred.push(Op::Path(entry.path.0));
             }
             Ok(None) => self.remove_missing(&entry, out),
@@ -2413,7 +2461,7 @@ impl Worker {
             (false, false) => {}
         }
         if self.busy(a) || self.busy(b) {
-            return out.defer_pair(a, b);
+            return self.defer_pair(a, b, out);
         }
         self.gap(Gap::Rename, b);
         let (ka, kb) = (key(a), key(b));
@@ -2431,7 +2479,7 @@ impl Worker {
             || self.busy(b)
             || found_b.as_ref().is_some_and(|f| self.busy(&f.entry.path.0))
         {
-            return out.defer_pair(a, b);
+            return self.defer_pair(a, b, out);
         }
         if let (Some(old), Some(found)) = (&known, &found_b) {
             if old.path.0 == found.entry.path.0 {
@@ -2457,7 +2505,7 @@ impl Worker {
                 .all(|p| self.snapshot.contains_key(&key(p)));
             if a_gone && target_free && parents_known && old.kind == found.entry.kind {
                 if let Some(drop) = split {
-                    self.undo_split(&ka, &kf, &drop, out);
+                    self.undo_split(&ka, &kf, drop, out);
                 }
                 let from = old.path.clone();
                 self.move_tree(&from, &found.entry.path);

@@ -961,6 +961,53 @@ fn repro_app_save_of_the_old_name_at_the_batch_time() {
     );
 }
 
+/// ノートを書き換えてすぐに名前を変え、その照合の時刻に、アプリが旧名のノートを保存しようとする
+#[test]
+#[ignore = "WX6：本物の監視で再現を試す"]
+fn repro_app_save_of_the_old_name_after_an_edit_and_a_rename() {
+    run_trials(
+        "レビューの候補 1：書き換えと名前変更の照合の時刻に、アプリが旧名のノートを保存しようとする",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("a.md", "v0");
+            let mut rig = Rig::open(sb);
+            let expected = disk_fp(&rig.sb, "a.md");
+            rig.act();
+            rig.mark("外部：a.md を書き換え、a.md -> b.md");
+            rig.sb.write("a.md", "v1-external-edit");
+            fs::rename(rig.sb.path("a.md"), rig.sb.path("b.md")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.app_save("a.md", "typed in the tab", Some(expected));
+            finish_by_rename(&rig, "a.md", "b.md")
+        },
+    );
+}
+
+/// フォルダの大文字と小文字だけを変え、その照合の時刻の前後に、中のノートの名前を変える
+#[test]
+#[ignore = "WX6：本物の監視で再現を試す"]
+fn repro_case_only_folder_rename_then_child_at_the_batch_boundary() {
+    run_trials(
+        "レビューの候補 2：フォルダの綴りだけを変え、その照合の時刻の前後に中のノートの名前を変える",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("Dir/a.md", "v0");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：Dir -> dir");
+            fs::rename(rig.sb.path("Dir"), rig.sb.path("dir")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.mark("外部：dir/a.md -> dir/b.md");
+            fs::rename(rig.sb.path("dir/a.md"), rig.sb.path("dir/b.md")).unwrap();
+            finish_by_rename(&rig, "dir/a.md", "dir/b.md")
+        },
+    );
+}
+
 /// 移動の途中の置き換え：アプリの名前変更とほぼ同時に、外部がそのノートを別のファイルで置き換える
 #[test]
 #[ignore = "WX1F：本物の監視で再現を試す"]

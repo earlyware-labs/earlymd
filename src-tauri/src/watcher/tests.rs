@@ -6278,6 +6278,49 @@ fn missing_item_waits_once_for_its_rename_record() {
     }
 }
 
+/// 待っている間に書き換えの記録がまた届いても、もう一度は待たない
+#[test]
+fn another_edit_record_does_not_extend_the_wait() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    fs::remove_file(sb.path("a.md")).unwrap();
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+    d.send(change(Action::Modified, "a.md"), 210);
+    d.tick(400);
+    assert_eq!(d.recorder.changes(), [ext_removed("a.md", EntryKind::Note)]);
+    assert!(d.worker.batch.is_empty());
+}
+
+/// 名前を変えたフォルダの子が、走査の後、内容を読む前に名前を変えても、組が届くのを待つ
+#[test]
+fn child_renamed_between_the_scan_and_the_read_is_a_rename() {
+    let sb = Sandbox::new();
+    sb.write("D/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    fs::rename(sb.path("D"), sb.path("E")).unwrap();
+    let (from, to) = (sb.path("E/a.md"), sb.path("E/f.md"));
+    d.gap_once(Gap::Fingerprint, "E/a.md", move || {
+        fs::rename(from, to).unwrap();
+    });
+    d.send(renamed_pair("D", "E"), 0);
+    d.tick(200);
+    d.send(renamed_pair("E/a.md", "E/f.md"), 210);
+    d.tick(400);
+    let ext = ChangeOrigin::External;
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("D", "E", EntryKind::Folder, ext),
+            renamed("E/a.md", "E/f.md", EntryKind::Note, ext),
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
 /// フォルダの名前を変えた後、無くなった子の記録がまだ届いていなければ、配下の照合を 1 回だけ待つ
 #[test]
 fn renamed_folder_waits_once_for_the_records_of_its_children() {
@@ -6305,6 +6348,64 @@ fn renamed_folder_waits_once_for_the_records_of_its_children() {
         assert_replay_is_actual(&entries, &d);
         assert!(d.worker.batch.is_empty());
     }
+}
+
+/// 前の処理が旧名を消した後で、組が書き換え中になって後回しになっても、`removed` を送らず、次の回に `renamed` を送る
+#[test]
+fn split_pair_is_restored_when_it_is_deferred() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "v0");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    sb.write("a.md", "v1-external-edit");
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    let op = Arc::new(Mutex::new(None));
+    let started = Arc::clone(&op);
+    let (shared, tx) = (Arc::clone(&d.worker.shared), d.tx.clone());
+    d.gap_once(Gap::Rename, "b.md", move || {
+        *lock(&started) = Some(begin_op(&shared, &tx, &["a.md"]));
+    });
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.send(renamed_pair("a.md", "b.md"), 10);
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+    drop(lock(&op).take());
+    d.pump(210);
+    d.tick(400);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("a.md", "b.md", EntryKind::Note, ChangeOrigin::External),
+            ext_modified(&sb, "b.md"),
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
+}
+
+/// 旧名を調べている間に名前が変わり、新名の実体が見つかっても、新名を先に加えず、組が届くのを待つ
+#[test]
+fn item_renamed_while_it_is_probed_waits_for_its_rename_record() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "v0");
+    let mut d = Driven::installed(&sb);
+    let entries = snapshot_entries(&d);
+    sb.write("a.md", "v1-external-edit");
+    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    d.worker.probe_aliases.insert("a.md".into(), "b.md".into());
+    d.send(change(Action::Modified, "a.md"), 0);
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+    d.worker.probe_aliases.clear();
+    d.send(renamed_pair("a.md", "b.md"), 210);
+    d.tick(400);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("a.md", "b.md", EntryKind::Note, ChangeOrigin::External),
+            ext_modified(&sb, "b.md"),
+        ]
+    );
+    assert_replay_is_actual(&entries, &d);
 }
 
 /// 本物の監視で、書き換えと名前変更を続けて行っても、名前変更が `renamed` で届く
