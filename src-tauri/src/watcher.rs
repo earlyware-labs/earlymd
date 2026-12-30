@@ -30,6 +30,7 @@
 //!   - **あふれ・エラー**：`vault-rescan`（`started`）を送り、Vault 全体を走査し直して写しと照合した差分を送る。
 //!     走査している間に届いた記録の対象（とその配下）は照合から外し、走査の後に、フォルダならその配下全体を
 //!     照合し直す。この後当てと、書き換え中の操作で保留したものがすべて片付いてから `finished`（実際の一覧）を送る。
+//!     読めないパスを解く処理があふれなどで無くなったら、5 秒後の調べ直しを入れ直す（[`Worker::reserve_unresolved`]）。
 //!     走査に失敗したら `finished` を送らず、間隔を延ばしながら走査し直す（その間は再走査中のまま）。
 //!   - **同じ名前の別のフォルダ**：削除か旧名の記録が届いたのに、照合のときに同じフォルダが見つかったら、別の
 //!     フォルダに替わったかもしれないので、配下全体を写しと比べる（`Worker::compare_replaced`）。
@@ -338,6 +339,9 @@ struct Shared {
     /// 照合の読み取りの直前に呼ぶ差し込み口（テスト用。[`Gap`]）
     #[cfg(test)]
     gap_hook: Mutex<Option<GapHook>>,
+    /// 処理役の状態の書き写し（再現の試験用。用意したときだけ書く）
+    #[cfg(all(test, windows))]
+    observation: std::sync::OnceLock<Mutex<tests::repro::rescan::Observation>>,
 }
 
 /// 照合の中で、「書き換え中か」を確かめた後、ディスクを読む直前の場所。テストの差し込み口
@@ -1112,6 +1116,10 @@ impl Worker {
 
     /// 知らせを 1 つ処理する（時刻 `now`）。止めるなら false
     fn handle(&mut self, msg: Msg, now: Instant) -> bool {
+        #[cfg(all(test, windows))]
+        if let Some(log) = self.shared.observation.get() {
+            lock(log).receive(self, &msg);
+        }
         match msg {
             Msg::Stop => return false,
             Msg::Raw(raw) => {
@@ -1204,6 +1212,10 @@ impl Worker {
         }
         if self.deadline.is_some_and(|t| t <= now) {
             self.flush(now);
+            #[cfg(all(test, windows))]
+            if let Some(log) = self.shared.observation.get() {
+                lock(log).flushed(self);
+            }
         }
     }
 
@@ -1247,10 +1259,52 @@ impl Worker {
             {
                 // 後当て・保留・読めなかったものがすべて片付いた
                 self.finish_rescan();
+            } else {
+                self.reserve_unresolved();
             }
         }
         if !self.batch.is_empty() {
             self.deadline = Some(now + self.window);
+        }
+    }
+
+    /// 再走査の未解決のキーのうち、解く処理がもう無いものを、ゆっくりの調べ直しに入れる。まとめが空のときに呼ぶ
+    ///
+    /// ゆっくりの調べ直しは、時刻になるとまとめに移る。そこであふれの印が付いていると、まとめごと捨てられる。
+    /// 親フォルダの比較が、子フォルダの控えを消し、子の比較が行われないこともある。キーだけが残ると、`finished` を
+    /// 送れない（設計書 8.5.1）。もう待っている処理と、その時刻は変えない
+    fn reserve_unresolved(&mut self) {
+        let Some(rescan) = &self.rescan else {
+            return;
+        };
+        let lost: Vec<String> = rescan
+            .unresolved
+            .iter()
+            .filter(|k| !self.stale.contains_key(*k))
+            .cloned()
+            .collect();
+        for k in lost {
+            let (path, tree) = match k.strip_suffix("\u{0}tree") {
+                Some(path) => (path, true),
+                None => (k.as_str(), false),
+            };
+            // 写しにあれば、キーではなく実体の綴りで調べる
+            let known = self.snapshot.get(path);
+            let rel = known.map_or_else(|| path.to_string(), |e| e.path.0.clone());
+            let op = match known {
+                _ if !tree => Op::Path(rel),
+                // 後から届いた名前変更の組を崩さないよう、列の処理の後に比べる
+                Some(e) if e.kind == EntryKind::Folder => Op::Replaced(rel),
+                // `Replaced` は写しに無いフォルダを調べないので、キーを解けない
+                _ => Op::Tree(rel),
+            };
+            #[cfg(all(test, windows))]
+            if let Some(log) = self.shared.observation.get() {
+                lock(log).reserved.push(k.clone());
+            }
+            self.stale.insert(k, op);
+            self.stale_at
+                .get_or_insert_with(|| Instant::now() + STALE_INTERVAL);
         }
     }
 

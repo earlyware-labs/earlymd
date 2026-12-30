@@ -5854,6 +5854,147 @@ fn app_case_only_folder_rename_keeps_the_contents() {
     assert_snapshot_is_actual(&d);
 }
 
+// ───────────── 未解決のキーを解く処理が無くなったとき（WX5） ─────────────
+
+/// ゆっくりの調べ直しの時刻に、あふれの印が付いていると、まとめに移した処理が捨てられる。読めるようになって
+/// いれば、もう一度調べ直して、記録が足されなくても `finished` が 1 回届く（形 A）
+#[cfg(windows)]
+#[test]
+fn unresolved_folder_dropped_by_an_overflow_is_retried() {
+    let sb = Sandbox::new();
+    sb.write("D/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let held = hold_folder(&sb.path("D"));
+    let tree = Worker::tree_key("D");
+    d.worker.retries.insert(tree.clone(), MAX_RETRIES);
+    d.send(Raw::Overflow, 0);
+    d.tick(200);
+    assert_eq!(unresolved(&d), std::slice::from_ref(&tree));
+    assert_eq!(ops_text_of_stale(&d), [r#"Tree("D")"#]);
+
+    // 期限の前に読めるようになり、期限の直前にあふれる
+    drop(held);
+    let at = d.worker.stale_at.unwrap();
+    assert!(d.worker.handle(Msg::Raw(Raw::Overflow), at));
+    let from = Instant::now();
+    d.worker.tick(at);
+    assert_eq!(unresolved(&d), [tree]);
+    assert_eq!(ops_text_of_stale(&d), [r#"Replaced("D")"#]);
+    let again = d.worker.stale_at.unwrap();
+    // 5 秒は、入れ直した時から数える
+    assert!(from + STALE_INTERVAL <= again && again <= Instant::now() + STALE_INTERVAL);
+    assert_eq!(d.recorder.finished(), 0);
+
+    d.worker.tick(again);
+    assert_eq!(d.recorder.finished(), 1);
+    assert!(!d.rescanning());
+    assert_snapshot_is_actual(&d);
+    assert!(d.worker.stale.is_empty() && d.worker.retries.is_empty());
+    assert_eq!(d.worker.next_wake(), None);
+}
+
+/// 再走査の途中で、ゆっくりの調べ直しの子フォルダと、親フォルダの比較が同じ回に入り、親が先に子の配下まで
+/// 比べても、子のキーを調べ直して `finished` が届く（形 B）
+#[test]
+fn unresolved_child_compared_with_its_parent_is_retried() {
+    let sb = Sandbox::new();
+    sb.write("P/sub/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let tree = Worker::tree_key("P/sub");
+    set_unresolved(&mut d, &[&tree]);
+    d.worker
+        .stale
+        .insert(tree.clone(), Op::Replaced("P/sub".into()));
+    d.worker.stale_at = Some(d.at(300));
+    d.send(
+        records(&[(Action::Removed, "P"), (Action::Added, "P")]),
+        200,
+    );
+    d.tick(300);
+    assert_eq!(unresolved(&d), [tree]);
+    assert_eq!(ops_text_of_stale(&d), [r#"Replaced("P/sub")"#]);
+    assert_eq!(d.recorder.finished(), 0);
+    let at = d.worker.stale_at.unwrap();
+    d.worker.tick(at);
+    assert_eq!(d.recorder.finished(), 1);
+    assert_eq!(d.recorder.changes(), []);
+}
+
+/// 解く処理の無いキーは、項目が写しにあってもなくても、ディスクにあってもなくても、1 回の調べ直しで解ける。
+/// 写しに無い項目がディスクにあれば、一覧に加わる
+#[test]
+fn every_kind_of_unresolved_key_is_retried() {
+    let sb = Sandbox::new();
+    sb.write("Dir/Note.md", "n");
+    sb.write("gone.md", "g");
+    sb.write("gone/x.md", "x");
+    let snapshot = Driven::installed(&sb).worker.snapshot;
+    fs::remove_file(sb.path("gone.md")).unwrap();
+    fs::rename(sb.path("gone"), sb.base.join("outside/gone")).unwrap();
+    sb.write("New/child.md", "c");
+    let trees = ["Dir", "gone", "New", "never"].map(Worker::tree_key);
+    let mut keys = vec!["dir", "dir/note.md", "gone.md", "new/child.md", "never.md"];
+    keys.extend(trees.iter().map(String::as_str));
+    for k in keys {
+        let mut one = Driven::installed(&sb);
+        one.worker.snapshot = snapshot.clone();
+        set_unresolved(&mut one, &[k]);
+        one.worker.deadline = Some(one.at(0));
+        one.tick(0);
+        assert_eq!(unresolved(&one), [k]);
+        assert_eq!(one.worker.stale.len(), 1, "{k:?}");
+        let at = one.worker.stale_at.unwrap();
+        one.worker.tick(at);
+        assert_eq!(one.recorder.finished(), 1, "{k:?}");
+        assert_eq!(one.worker.next_wake(), None, "{k:?}");
+        if k.starts_with("new") {
+            assert!(one.worker.snapshot.contains_key("new/child.md"), "{k:?}");
+        }
+    }
+}
+
+/// もう待っている処理と、その時刻は変えない。処理の無いキーは、同じ時刻に一緒に調べる
+#[test]
+fn reserving_unresolved_keys_keeps_the_waiting_retry() {
+    let sb = Sandbox::new();
+    sb.write("D/a.md", "a");
+    sb.write("b.md", "b");
+    let mut d = Driven::installed(&sb);
+    let tree = Worker::tree_key("D");
+    set_unresolved(&mut d, &[&tree, "b.md"]);
+    // 作り直すと `Replaced("D")` になるので、上書きすれば分かる
+    d.worker.stale.insert(tree, Op::Tree("D".into()));
+    d.worker.stale_at = Some(d.at(700));
+    d.worker.deadline = Some(d.at(0));
+    d.tick(0);
+    assert_eq!(d.worker.stale_at, Some(d.at(700)));
+    assert_eq!(ops_text_of_stale(&d), [r#"Path("b.md")"#, r#"Tree("D")"#]);
+    assert_eq!(d.worker.deadline, None);
+    d.tick(700);
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 調べ直してもまだ読めなければ、`finished` を送らずに、5 秒ごとの調べ直しを続ける
+#[test]
+fn reserved_key_waits_until_it_can_be_read() {
+    let sb = Sandbox::new();
+    sb.write("a.md", "a");
+    let mut d = Driven::installed(&sb);
+    set_unresolved(&mut d, &["a.md"]);
+    d.worker.retries.insert("a.md".into(), MAX_RETRIES + 1);
+    d.worker.probe_errors.insert("a.md".into());
+    d.worker.deadline = Some(d.at(0));
+    d.tick(0);
+    let at = d.worker.stale_at.unwrap();
+    d.worker.tick(at);
+    assert_eq!(ops_text_of_stale(&d), [r#"Path("a.md")"#]);
+    assert_eq!(d.recorder.finished(), 0);
+    d.worker.probe_errors.clear();
+    let at = d.worker.stale_at.unwrap();
+    d.worker.tick(at);
+    assert_eq!(d.recorder.finished(), 1);
+}
+
 // WX1F：本物の監視での再現の試験（どれも `#[ignore]`）
 #[cfg(windows)]
-mod repro;
+pub(super) mod repro;
