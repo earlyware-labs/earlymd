@@ -3192,10 +3192,7 @@ fn app_rename_between_the_busy_check_and_the_read_is_not_reported_as_removed() {
 }
 
 /// 内容の指紋を読む直前に、アプリが同じノートの名前変更を始めて終えても、外部の削除として送らない。
-/// 届くのは `renamed`（app）で、外部の削除・作成は届かない
-///
-/// 名前変更の前に外部が書き換えていた内容は、製品の名前変更が移動後の指紋を照合の基準として渡すので、
-/// この試験の範囲では確かめない（競合によらない今の扱い）
+/// 届くのは `renamed`（app）と、名前変更の前に外部が書き換えた内容の `modified`（external。移動先のパス）
 #[test]
 fn app_rename_before_the_fingerprint_read_is_not_reported_as_removed() {
     let sb = Sandbox::new();
@@ -3222,28 +3219,9 @@ fn app_rename_before_the_fingerprint_read_is_not_reported_as_removed() {
     );
     d.tick(400);
     d.tick(600);
-    let changes = d.recorder.changes();
     assert_eq!(
-        changes.first(),
-        Some(&VaultChange::Renamed {
-            from: vp("n.md"),
-            to: vp("m.md"),
-            kind: EntryKind::Note,
-            origin: ChangeOrigin::App,
-        }),
-        "{changes:?}"
-    );
-    assert!(
-        !changes.iter().any(|c| matches!(
-            c,
-            VaultChange::Removed { .. }
-                | VaultChange::Created { .. }
-                | VaultChange::Renamed {
-                    origin: ChangeOrigin::External,
-                    ..
-                }
-        )),
-        "{changes:?}"
+        d.recorder.changes(),
+        renamed_then_edited(disk_fp(&sb, "m.md"), "n.md", "m.md")
     );
     assert!(d.worker.snapshot.contains_key("m.md"));
     assert!(!d.worker.snapshot.contains_key("n.md"));
@@ -3362,6 +3340,155 @@ fn edited_then_renamed(edited: Fingerprint, from: &str, to: &str) -> Vec<VaultCh
             origin: ChangeOrigin::App,
         },
     ]
+}
+
+/// アプリの名前変更 `from` → `to` の後に、それが追い越した外部の書き換え（指紋 `edited`）が移動先のパスで届く、
+/// という変更の並び（日時を除く）
+fn renamed_then_edited(edited: Fingerprint, from: &str, to: &str) -> Vec<VaultChange> {
+    vec![
+        VaultChange::Renamed {
+            from: vp(from),
+            to: vp(to),
+            kind: EntryKind::Note,
+            origin: ChangeOrigin::App,
+        },
+        VaultChange::Modified {
+            path: vp(to),
+            fingerprint: edited,
+            origin: ChangeOrigin::External,
+            created: None,
+        },
+    ]
+}
+
+/// 外部の書き換えの照合の前に、アプリがそのノートの名前を変えても、書き換えは移動先のパスの `modified` で
+/// 1 回だけ届く。外部が先に綴りを変えていても同じ（WX3）
+#[test]
+fn external_edit_overtaken_by_an_app_rename_is_reported_once() {
+    for current in ["n.md", "N.md"] {
+        let sb = Sandbox::new();
+        sb.write("n.md", "前の内容");
+        let mut d = Driven::installed(&sb);
+        if current != "n.md" {
+            fs::rename(sb.path("n.md"), sb.path(current)).unwrap();
+            d.send(renamed_pair("n.md", current), 0);
+        }
+        sb.write(current, "外部が書き換えた内容");
+        d.send(change(Action::Modified, current), 0);
+        d.app_rename(&sb, current, "m.md")();
+        d.pump(50);
+        let expected = renamed_then_edited(disk_fp(&sb, "m.md"), current, "m.md");
+        // 1 回の `vault-changed` に、この順で入る
+        assert!(
+            matches!(d.recorder.events().as_slice(), [Event::Changed(list)] if *list == expected),
+            "{current}: {:?}",
+            d.recorder.events()
+        );
+        // まとめていた書き換えの記録と、アプリの名前変更の記録を照合しても、重ねて送らない
+        d.send(renamed_pair(current, "m.md"), 60);
+        d.tick(200);
+        d.tick(400);
+        assert_eq!(d.recorder.changes(), expected, "{current}");
+        assert!(d.worker.batch.is_empty(), "{current}");
+        assert_eq!(Model::new(&snapshot_entries(&d)), actual(&d.vault));
+    }
+}
+
+/// 外部が別のファイルで置き換えていれば、作成日時も移動先の値で届き、後の照合で重ねて送らない（WX3）
+#[cfg(windows)]
+#[test]
+fn external_replacement_overtaken_by_an_app_rename_carries_its_creation_time() {
+    let sb = Sandbox::new();
+    sb.write("n.md", "前の内容");
+    set_created(&sb, "n.md", 978_307_200);
+    let mut d = Driven::installed(&sb);
+    fs::write(sb.base.join("outside/new.md"), "置き換えた内容").unwrap();
+    fs::rename(sb.base.join("outside/new.md"), sb.path("n.md")).unwrap();
+    d.send(change(Action::Modified, "n.md"), 0);
+    d.app_rename(&sb, "n.md", "m.md")();
+    d.pump(50);
+    d.send(renamed_pair("n.md", "m.md"), 60);
+    d.tick(200);
+    d.tick(400);
+    let modified: Vec<VaultChange> = d
+        .recorder
+        .timed_changes()
+        .into_iter()
+        .filter(|c| matches!(c, VaultChange::Modified { .. }))
+        .collect();
+    assert_eq!(
+        modified,
+        vec![VaultChange::Modified {
+            path: vp("m.md"),
+            fingerprint: disk_fp(&sb, "m.md"),
+            origin: ChangeOrigin::External,
+            created: times_text(&sb, "m.md").1,
+        }]
+    );
+}
+
+/// 指紋が未計算のノートでも、名前変更が追い越した書き換えを送る：大きさと更新日時を保った書き換えは、旧名の記録が
+/// 照合を待っていれば送る。記録がまだ無くても、大きさか更新日時が違えば送る。どちらでもなければ送らない（WX3）
+#[test]
+fn app_rename_of_an_uncomputed_note_reports_only_an_overtaken_edit() {
+    for (text, notified) in [
+        (Some("後の内容"), true),
+        (Some("大きさの違う内容"), false),
+        (None, false),
+    ] {
+        let sb = Sandbox::new();
+        sb.write("n.md", "前の内容");
+        let mut d = Driven::unfilled(&sb);
+        if let Some(text) = text {
+            rewrite_keeping_time(&sb, "n.md", text);
+        }
+        if notified {
+            d.send(change(Action::Modified, "n.md"), 0);
+        }
+        d.app_rename(&sb, "n.md", "m.md")();
+        d.pump(50);
+        d.send(renamed_pair("n.md", "m.md"), 60);
+        d.tick(260);
+        let mut expected = renamed_then_edited(disk_fp(&sb, "m.md"), "n.md", "m.md");
+        if text.is_none() {
+            expected.truncate(1);
+        }
+        assert_eq!(d.recorder.changes(), expected, "{text:?}");
+    }
+}
+
+/// コマンドが移動の途中の書き換えとして知らせた内容は重ねて送らない。移動の後の内容を読めなかった（更新日時が
+/// 空の指紋）ときは、その指紋を送らず、移動先の照合がディスクの内容を 1 回送る（WX3）
+#[test]
+fn app_rename_does_not_repeat_or_invent_an_external_edit() {
+    for told in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("n.md", "前の内容");
+        let mut d = Driven::installed(&sb);
+        let op = d.begin(&["n.md", "m.md"]);
+        sb.write("n.md", "外部が書き換えた内容");
+        fs::rename(sb.path("n.md"), sb.path("m.md")).unwrap();
+        let fp = disk_fp(&sb, "m.md");
+        let expected = renamed_then_edited(fp.clone(), "n.md", "m.md");
+        if told {
+            op.app_changes(expected.clone(), vec![(vp("m.md"), fp)]);
+        } else {
+            let unread = Fingerprint {
+                modified: String::new(),
+                ..fp
+            };
+            op.app_changes(vec![expected[0].clone()], vec![(vp("m.md"), unread)]);
+        }
+        d.pump(50);
+        assert_eq!(
+            d.recorder.changes().len(),
+            if told { 2 } else { 1 },
+            "{told}"
+        );
+        d.send(renamed_pair("n.md", "m.md"), 60);
+        d.tick(260);
+        assert_eq!(d.recorder.changes(), expected, "{told}");
+    }
 }
 
 /// アプリの名前変更の最中に、外部で別のファイルが消えても、その削除は `removed`（external）で届く

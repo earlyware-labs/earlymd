@@ -760,6 +760,35 @@ fn repro_external_edit_then_app_rename_of_an_attachment() {
     );
 }
 
+/// 指紋が未計算のノートを、外部が大きさと更新日時を保って書き換えた直後に、アプリが名前を変える。更新日時と大きさでは
+/// 違いが分からないので、旧名の記録が、アプリの操作の終わりより先に処理役へ届いているかで決まる
+#[test]
+#[ignore = "WX3：本物の監視で再現を試す"]
+fn repro_external_edit_keeping_time_of_an_uncomputed_note_then_app_rename() {
+    run_trials(
+        "未計算のノートを、外部が大きさと更新日時を保って書き換えた直後に、アプリが名前を変える",
+        spread(&[0]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("n.md", "aaaa");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：大きさと更新日時を保って書き換える");
+            rewrite_keeping_time(&rig.sb, "n.md", "bbbb");
+            sleep_us(trial.delay_us);
+            let result = rig.app_rename("n.md", "m.md");
+            rig.idle();
+            let hit = result == "成功" && !rig.has_modified_as_on_disk("m.md");
+            Outcome {
+                hit,
+                note: format!("アプリの名前変更：{result}"),
+                log: rig.dump(all),
+            }
+        },
+    );
+}
+
 /// 形 1a：外部で消えたフォルダの名前へ、アプリがノートを動かす
 #[test]
 #[ignore = "WX1F：本物の監視で再現を試す"]
