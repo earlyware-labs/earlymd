@@ -1279,16 +1279,34 @@ impl Worker {
             }
             // 親の名前も短いことがあるので、実体の綴りにする
             match self.probe(parent) {
-                Ok(Some(found)) if self.snapshot.contains_key(&found.entry.path.key()) => {
-                    parents.entry(found.entry.path.0).or_default().push(rel);
+                Ok(found) => {
+                    let k = found
+                        .as_ref()
+                        .map_or_else(|| key(parent), |f| f.entry.path.key());
+                    let known = self
+                        .snapshot
+                        .get(&k)
+                        .is_some_and(|e| e.kind == EntryKind::Folder);
+                    let tries = self.retries.get(&key(&rel)).copied().unwrap_or(0);
+                    match found {
+                        // 親の名前も短く、写しのどのフォルダか分からない：名前を変えられた途中なら、元の名前に戻った
+                        // ときに見つかる。消えたフォルダはもう見つからないので、上限まで調べ直したら終える
+                        None if !known
+                            && tries < MAX_RETRIES
+                            && parent.split('/').any(looks_like_short_name) =>
+                        {
+                            self.retry(&rel, &io::ErrorKind::NotFound.into(), out);
+                        }
+                        // 写しでフォルダでない（無い・ファイル）：直下の項目も写しに無い
+                        _ if !known => self.settled_short_name(&rel),
+                        Some(f) if f.entry.kind == EntryKind::Folder => {
+                            parents.entry(f.entry.path.0).or_default().push(rel);
+                        }
+                        // 写しにあるフォルダが見つからない：名前を変えられた途中かもしれない（すぐに元の名前へ戻ると、
+                        // 親の記録では配下を調べない）。写しからフォルダが消えるか、また見つかるまで調べ直す
+                        _ => self.retry(&rel, &io::ErrorKind::NotFound.into(), out),
+                    }
                 }
-                // 写しにある親が見つからない：名前を変えられた途中かもしれない（すぐに元の名前へ戻ると、親の記録
-                // では配下を調べない）。親が写しから消えるか、また見つかるまで調べ直す
-                Ok(None) if self.snapshot.contains_key(&key(parent)) => {
-                    self.retry(&rel, &io::ErrorKind::NotFound.into(), out);
-                }
-                // 親が写しに無い：直下の項目も写しに無い
-                Ok(_) => self.settled(&key(&rel)),
                 Err(err) => self.retry(&rel, &err, out),
             }
         }
@@ -1297,7 +1315,7 @@ impl Worker {
             match self.missing_children(&parent) {
                 Ok(list) => {
                     for rel in &rels {
-                        self.settled(&key(rel));
+                        self.settled_short_name(rel);
                     }
                     missing.extend(list.into_iter().map(|m| (m, rels[0].clone())));
                 }
@@ -1337,6 +1355,20 @@ impl Worker {
                 continue;
             }
             self.reconcile(&rel, out);
+        }
+    }
+
+    /// 短い名前の形の記録の、親フォルダの直下の比較が済んだ（要らないと分かった）ので、そのキーを解く。
+    /// 記録のパスのファイルが写しにあるなら、短い形の名前は実体の名前である。そのキーは、ほかのファイルと同じく
+    /// `reconcile` と `check_modified` が解く（ここで解くと、ゆっくりの調べ直しに残っている処理まで消す）
+    fn settled_short_name(&mut self, rel: &str) {
+        let k = key(rel);
+        let is_file = self
+            .snapshot
+            .get(&k)
+            .is_some_and(|e| e.kind != EntryKind::Folder);
+        if !is_file {
+            self.settled(&k);
         }
     }
 

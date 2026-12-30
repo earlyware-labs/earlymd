@@ -5136,7 +5136,7 @@ fn short_name_with_a_parent_renamed_back() {
 }
 
 /// 親フォルダの名前が変わっている間に照合が来て、その後で元の名前に戻ったときも、消えたノートの `removed` を送る。
-/// 戻らずに無くなったときは、親フォルダの `removed` だけを送り、調べ直しを終える
+/// 戻らずに無くなったときは、親フォルダの `removed` だけを送り、調べ直しを終える。調べ直しは回数を数える
 #[test]
 fn short_name_while_the_parent_is_missing() {
     for back in [true, false] {
@@ -5149,6 +5149,11 @@ fn short_name_while_the_parent_is_missing() {
         d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
         d.tick(200);
         assert_eq!(d.recorder.changes(), []);
+        assert_eq!(
+            ops_text(&d.worker.batch.ops),
+            [r#"Path("dir/LONGNA~1.MD")"#]
+        );
+        assert_eq!(d.worker.retries.get("dir/longna~1.md"), Some(&1));
         if back {
             fs::rename(&away, sb.path("dir")).unwrap();
         }
@@ -5164,6 +5169,152 @@ fn short_name_while_the_parent_is_missing() {
         assert!(d.worker.batch.is_empty());
         assert!(d.worker.retries.is_empty());
     }
+}
+
+/// 親フォルダが見つからないまま調べ直しの上限を超えたら、ゆっくりの調べ直しに入る。親が戻ったときも、写しから
+/// 消えたときも、調べ直しと未解決のキーが消え、再走査が終わる
+#[test]
+fn short_name_with_a_long_missing_parent_moves_to_the_slow_retry() {
+    for back in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("dir/long name of a note.md", "x");
+        let mut d = Driven::installed(&sb);
+        fs::remove_file(sb.path("dir/long name of a note.md")).unwrap();
+        let away = sb.base.join("outside/away");
+        fs::rename(sb.path("dir"), &away).unwrap();
+        set_unresolved(&mut d, &[]);
+        d.worker
+            .retries
+            .insert("dir/longna~1.md".into(), MAX_RETRIES);
+        d.send(change(Action::Removed, "dir/LONGNA~1.MD"), 0);
+        d.tick(200);
+        assert!(d.worker.batch.is_empty());
+        assert_eq!(ops_text_of_stale(&d), [r#"Path("dir/LONGNA~1.MD")"#]);
+        assert_eq!(unresolved(&d), ["dir/longna~1.md"]);
+        assert_eq!(d.recorder.finished(), 0);
+        let expected = if back {
+            fs::rename(&away, sb.path("dir")).unwrap();
+            ext_removed("dir/long name of a note.md", EntryKind::Note)
+        } else {
+            d.send(change(Action::Removed, "dir"), 300);
+            d.tick(500);
+            ext_removed("dir", EntryKind::Folder)
+        };
+        // ゆっくりの調べ直しの時刻は、実際の時計で決まる
+        d.worker.stale_at = d.worker.stale_at.map(|_| d.at(5200));
+        d.tick(5200);
+        assert_eq!(d.recorder.changes(), [expected]);
+        assert!(d.worker.batch.is_empty());
+        assert!(d.worker.retries.is_empty());
+        assert!(d.worker.stale.is_empty());
+        assert_eq!(d.recorder.finished(), 1);
+    }
+}
+
+/// 親フォルダも短い名前で届き、照合のときに見つからなければ、上限まで調べ直す。元の名前に戻れば消えたノートの
+/// `removed` を送り、見つからないままなら、ゆっくりの調べ直しに入れずに終える
+#[test]
+fn short_name_of_a_missing_parent_is_retried_up_to_the_limit() {
+    for back in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("long folder/x.md", "x");
+        let mut d = Driven::installed(&sb);
+        d.worker
+            .probe_aliases
+            .insert("longfo~1".into(), "long folder".into());
+        fs::remove_file(sb.path("long folder/x.md")).unwrap();
+        let away = sb.base.join("outside/away");
+        fs::rename(sb.path("long folder"), &away).unwrap();
+        set_unresolved(&mut d, &[]);
+        d.send(change(Action::Removed, "LONGFO~1/x.md"), 0);
+        d.tick(200);
+        assert_eq!(ops_text(&d.worker.batch.ops), [r#"Path("LONGFO~1/x.md")"#]);
+        assert_eq!(d.worker.retries.get("longfo~1/x.md"), Some(&1));
+        assert_eq!(d.recorder.finished(), 0);
+        if back {
+            fs::rename(&away, sb.path("long folder")).unwrap();
+            d.tick(400);
+            assert_eq!(
+                d.recorder.changes(),
+                [ext_removed("long folder/x.md", EntryKind::Note)]
+            );
+        } else {
+            for n in 2..=u64::from(MAX_RETRIES) {
+                d.tick(200 * n);
+                assert!(!d.worker.batch.is_empty(), "{n} 回目");
+            }
+            d.tick(200 * (u64::from(MAX_RETRIES) + 1));
+            assert_eq!(d.recorder.changes(), []);
+        }
+        assert!(d.worker.batch.is_empty());
+        assert!(d.worker.retries.is_empty());
+        assert!(d.worker.stale.is_empty());
+        assert_eq!(d.recorder.finished(), 1);
+    }
+}
+
+/// 親フォルダが同じ名前のファイルに入れ替わったら、直下を比べずに終える。写しにまだフォルダとして残っている間は
+/// 調べ直し、親の記録で写しがファイルになったら終える
+#[test]
+fn short_name_with_a_parent_replaced_by_a_file() {
+    for same_batch in [true, false] {
+        let sb = Sandbox::new();
+        sb.write("dir.md/long name of a note.md", "x");
+        let mut d = Driven::installed(&sb);
+        fs::remove_dir_all(sb.path("dir.md")).unwrap();
+        sb.write("dir.md", "file");
+        d.send(change(Action::Removed, "dir.md/LONGNA~1.MD"), 0);
+        if !same_batch {
+            d.tick(200);
+            assert_eq!(d.recorder.changes(), []);
+            assert_eq!(d.worker.retries.get("dir.md/longna~1.md"), Some(&1));
+        }
+        d.send(
+            records(&[(Action::Removed, "dir.md"), (Action::Added, "dir.md")]),
+            300,
+        );
+        d.tick(500);
+        assert_eq!(
+            d.recorder.changes(),
+            [
+                ext_removed("dir.md", EntryKind::Folder),
+                ext_created("dir.md", EntryKind::Note)
+            ]
+        );
+        assert!(d.worker.batch.is_empty());
+        assert!(d.worker.retries.is_empty());
+        assert!(d.worker.stale.is_empty());
+    }
+}
+
+/// 短い名前の形が実体の名前であるファイルを写しに加えても、ゆっくりの調べ直しに残っている処理と、その未解決の
+/// キーは消さない（[`queue_added_file_keeps_its_waiting_slow_retry`] と同じ決まり）
+#[test]
+fn short_name_shape_of_a_real_name_keeps_its_waiting_slow_retry() {
+    let sb = Sandbox::new();
+    fs::create_dir(sb.path("dir")).unwrap();
+    let mut d = Driven::installed(&sb);
+    set_unresolved(&mut d, &["dir/a~1.md"]);
+    d.worker
+        .retries
+        .insert("dir/a~1.md".into(), MAX_RETRIES + 1);
+    let slow = Op::Path("dir/A~1.md".into());
+    d.worker.stale.insert("dir/a~1.md".into(), slow);
+    d.worker.stale_at = Some(d.at(5000));
+    sb.write("dir/A~1.md", "x");
+    d.send(change(Action::Added, "dir/A~1.md"), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [ext_created("dir/A~1.md", EntryKind::Note)]
+    );
+    assert_eq!(ops_text_of_stale(&d), [r#"Path("dir/A~1.md")"#]);
+    assert_eq!(unresolved(&d), ["dir/a~1.md"]);
+    assert_eq!(d.worker.retries.get("dir/a~1.md"), Some(&(MAX_RETRIES + 1)));
+    assert_eq!(d.recorder.finished(), 0);
+    d.tick(5000);
+    assert!(d.worker.stale.is_empty());
+    assert_eq!(d.recorder.finished(), 1);
 }
 
 /// 親フォルダの中身を読めないときは、読めるようになってから配下を比べて違いを送る

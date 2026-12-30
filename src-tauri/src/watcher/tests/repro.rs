@@ -1229,6 +1229,43 @@ fn repro_short_name_removal_then_folder_renamed_back() {
     );
 }
 
+/// 上と同じ操作で、親フォルダも短い名前のパスで指す（WX2 で追加）
+#[test]
+#[ignore = "WX2：本物の監視で再現を試す"]
+fn repro_short_name_removal_through_a_short_folder_name_then_renamed_back() {
+    run_trials(
+        "短い名前：まとめの時刻の前後に、親フォルダも短い名前のパスで消し、親フォルダの名前を変えて戻す",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let folder = "long name of a folder";
+            let sb = Sandbox::new();
+            sb.write(&format!("{folder}/x.md"), "v0");
+            sb.write(&format!("{folder}/keep.md"), "v0");
+            sb.write("t.md", "t");
+            let mut rig = Rig::open(sb);
+            let short = short_name(&rig.sb.path(folder));
+            assert!(short.contains('~'), "このドライブでは短い名前が作られない");
+            rig.act();
+            rig.mark("外部：t.md を書き換える（まとめが始まる）");
+            rig.sb.write("t.md", "t-edited");
+            sleep_us(trial.delay_us);
+            rig.mark(&format!("外部：短い名前 {short}/x.md のパスで消す"));
+            fs::remove_file(rig.sb.path(&format!("{short}/x.md"))).unwrap();
+            for (from, to) in [(folder, "tmp"), ("tmp", folder)] {
+                rig.mark(&format!("外部：{from} -> {to}"));
+                // 処理役がフォルダを読んでいる間は名前を変えられないことがあるので、できるまで繰り返す
+                assert!(
+                    wait_until(LONG, || fs::rename(rig.sb.path(from), rig.sb.path(to))
+                        .is_ok()),
+                    "フォルダの名前を変えられない"
+                );
+            }
+            finish_by_list(&rig)
+        },
+    );
+}
+
 /// 短い名前のパスで消した後、親フォルダを 300 ミリ秒の間だけ共有なしで開いて中身を読めなくし、放した直後に
 /// 同じフォルダの別のノートの名前を変える（WX2 で追加）
 #[test]
