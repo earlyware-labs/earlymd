@@ -1364,13 +1364,13 @@ impl Worker {
                 .snapshot
                 .get(&folder.key())
                 .is_some_and(|e| e.kind == EntryKind::Folder);
+            // フォルダそのものは `diff` が照合から外したので、ここで照合する。写しに無い（ファイルだった）なら
+            // 加え、中身は、追加されたフォルダを読めなかったときと同じく調べ直す（[`Worker::add_tree`]）。
+            // 綴りだけが違えば `renamed` を送る
+            self.reconcile(&folder.0, out);
             if known {
-                // 読めなかったフォルダの配下は写しを保ち、調べ直す
+                // 前からあるフォルダの配下は写しを保ち、調べ直す
                 self.retry_replaced(&folder.0, &err, out);
-            } else {
-                // 写しに無い（ファイルだった）フォルダは、`diff` が照合から外したので、ここで加える。中身は、
-                // 追加されたフォルダを読めなかったときと同じく調べ直す（[`Worker::add_tree`]）
-                self.reconcile(&folder.0, out);
             }
         }
         self.settled(&Self::tree_key(rel));

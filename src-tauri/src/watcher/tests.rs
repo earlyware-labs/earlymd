@@ -5701,18 +5701,24 @@ fn slow_retry_compares_the_replaced_folder() {
     assert_eq!(d.recorder.finished(), 1);
 }
 
-/// 替わったフォルダの中に、読めない子フォルダがあるとき。写しに無い子・写しではファイルだった子・写しにある子の
-/// どれも、読めるようになれば配下まで一覧に合う
+/// 替わったフォルダの中に、読めない子フォルダがあるとき。写しに無い子・写しではファイルだった子・写しにある子・
+/// 綴りだけが違う子のどれも、読めるようになれば配下まで一覧に合う
 #[cfg(windows)]
 #[test]
 fn unreadable_child_of_a_replaced_folder_is_compared_later() {
-    for old_child in [None, Some("P/sub"), Some("P/sub/old.md")] {
+    for old_child in [
+        None,
+        Some("P/sub"),
+        Some("P/sub/old.md"),
+        Some("P/Sub/old.md"),
+    ] {
         let sb = Sandbox::new();
         sb.write("P/keep.md", "k");
         if let Some(rel) = old_child {
             sb.write(rel, "old");
         }
         let mut d = Driven::installed(&sb);
+        let entries = d.vault.scan().unwrap().entries;
         swap_folder(&sb, "P", &[("new.md", "new")]);
         sb.write("P/sub/n.md", "n");
         let held = hold_folder(&sb.path("P/sub"));
@@ -5725,6 +5731,7 @@ fn unreadable_child_of_a_replaced_folder_is_compared_later() {
         drop(held);
         d.tick(400);
         assert_snapshot_is_actual(&d);
+        assert_eq!(Model::replay(&entries, &d.recorder), actual(&d.vault));
         assert!(d.worker.batch.is_empty(), "{old_child:?}");
         assert!(d.worker.retries.is_empty(), "{old_child:?}");
     }

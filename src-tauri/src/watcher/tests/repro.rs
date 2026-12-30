@@ -1465,3 +1465,78 @@ fn repro_app_folder_move_onto_the_name_of_a_removed_folder() {
         },
     );
 }
+
+/// 再走査の途中で、ゆっくりの調べ直しに入った子フォルダの比較と、親フォルダの比較が同じまとめに入ると、
+/// `finished` が届かなくなるか（WX4 で追加）。読み取りの設定は製品の既定のままで、再走査は、
+/// 4 本のスレッドの書き込みであふれが起きたときだけ始まる。始まった回数も書き出す
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_parent_compared_with_a_slow_child_during_a_rescan() {
+    let trials = (0..env_number("WX1F_STORMS", 5) * 4)
+        .map(|i| {
+            let before = [10, 50, 100, 150][i % 4];
+            Trial {
+                label: format!("期限の {before} ms 前"),
+                // 1 回目の照合（200 ミリ秒後）から 25 回調べ直した後、5 秒で期限になる
+                delay_us: (200 + 25 * 200 + 5000 - before) * 1000,
+            }
+        })
+        .collect();
+    let rescans = AtomicUsize::new(0);
+    run_trials(
+        "再走査の途中：ゆっくりの調べ直しの子フォルダと、親フォルダの比較が同じまとめに入る",
+        trials,
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("P/sub/old.md", "old");
+            sb.write("held/k.md", "k");
+            fs::create_dir_all(sb.base.join("outside/incoming/sub")).unwrap();
+            fs::write(sb.base.join("outside/incoming/sub/new.md"), "new").unwrap();
+            for t in 0..4 {
+                fs::create_dir_all(sb.path(&format!("copied/t{t}"))).unwrap();
+            }
+            let mut rig = Rig::open_with(sb, Options::default(), false);
+            rig.act();
+            let other = hold_folder(&rig.sb.path("held"));
+            let until = Instant::now() + Duration::from_millis(500);
+            std::thread::scope(|scope| {
+                for t in 0..4 {
+                    let dir = rig.sb.path(&format!("copied/t{t}"));
+                    scope.spawn(move || {
+                        let mut i = 0;
+                        while Instant::now() < until {
+                            fs::write(dir.join(format!("copied-file-{i:06}.md")), "x").unwrap();
+                            i += 1;
+                        }
+                    });
+                }
+            });
+            rig.recorder.settle(Duration::from_millis(1500));
+            let rescanning = rig.watchers.is_rescanning();
+            if rescanning {
+                rescans.fetch_add(1, Ordering::SeqCst);
+            }
+            rig.mark("外部：P を入れ替え、P/sub を共有なしで開く");
+            rig.move_out("P", "old-P");
+            rig.move_in("incoming", "P");
+            let held = hold_folder(&rig.sb.path("P/sub"));
+            sleep_us(trial.delay_us);
+            drop(held);
+            rig.mark("外部：P/sub を放し、P -> T -> P");
+            fs::rename(rig.sb.path("P"), rig.sb.path("T")).unwrap();
+            fs::rename(rig.sb.path("T"), rig.sb.path("P")).unwrap();
+            drop(other);
+            let done = wait_until(Duration::from_secs(20), || {
+                std::thread::sleep(Duration::from_millis(200));
+                !rig.watchers.is_rescanning() && rig.list_matches()
+            });
+            Outcome {
+                hit: !done,
+                note: format!("再走査の途中だったか：{rescanning}。20 秒で片付いたか：{done}"),
+                log: rig.dump(|text| !text.starts_with("通知")),
+            }
+        },
+    );
+    println!("再走査が始まった回: {} 回", rescans.load(Ordering::SeqCst));
+}
