@@ -2368,3 +2368,189 @@ describe("IME の延期と待ちの交錯", () => {
     expect(f.mock.fileText("a.md")).toBe("変換x# A\r\n本文\r\n");
   });
 });
+
+/** 更新日時は回ごとに違うので、1 つの値に決めた。 */
+const UNCOMPUTED = {
+  modified: "134431175128098695",
+  size: 2,
+  sha256: "0270da4daac514f30bece5788a87ad7b800f59476d0d7e6f70d4b61fbc4f5e9e",
+};
+
+/**
+ * `D` → `E`、続けて `E/a.md` → `E/f.md` と外部で名前を変えたときに、本物の監視から届いた `vault-changed` の列。
+ * 外側の配列の 1 つが、1 回の `vault-changed` の `changes` である。`src-tauri/src/watcher/tests/repro.rs` の
+ * `repro_events_of_folder_rename_then_child_rename` と `repro_events_of_folder_rename_then_uncomputed_child_rename` が
+ * 書き出したものを写した。400 回とも、この 4 通りのどれかだった。
+ */
+const FOLDER_THEN_CHILD: readonly { readonly name: string; readonly events: readonly VaultChange[][] }[] = [
+  {
+    name: "1 回の通知で届く",
+    events: [
+      [
+        { type: "renamed", from: "D", to: "E", kind: "folder", origin: "external" },
+        { type: "renamed", from: "E/a.md", to: "E/f.md", kind: "note", origin: "external" },
+      ],
+    ],
+  },
+  {
+    name: "2 回の通知に分かれて届く",
+    events: [
+      [{ type: "renamed", from: "D", to: "E", kind: "folder", origin: "external" }],
+      [{ type: "renamed", from: "E/a.md", to: "E/f.md", kind: "note", origin: "external" }],
+    ],
+  },
+  {
+    name: "1 回の通知で、最後の名前の modified と一緒に届く",
+    events: [
+      [
+        { type: "renamed", from: "D", to: "E", kind: "folder", origin: "external" },
+        { type: "renamed", from: "E/a.md", to: "E/f.md", kind: "note", origin: "external" },
+        { type: "modified", path: "E/f.md", fingerprint: UNCOMPUTED, origin: "external", created: null },
+      ],
+    ],
+  },
+  {
+    name: "2 回の通知に分かれ、1 回目に途中の名前の modified が入る",
+    events: [
+      [
+        { type: "renamed", from: "D", to: "E", kind: "folder", origin: "external" },
+        { type: "modified", path: "E/a.md", fingerprint: UNCOMPUTED, origin: "external", created: null },
+      ],
+      [{ type: "renamed", from: "E/a.md", to: "E/f.md", kind: "note", origin: "external" }],
+    ],
+  },
+];
+
+describe.each(FOLDER_THEN_CHILD)("フォルダの名前変更に続けて、中のノートの名前が変わった：$name", ({ events }) => {
+  const finalNotice = { kind: "renamed", to: "E/f.md" };
+
+  async function openNote(): Promise<DocId> {
+    await f.mock.invoke("create_folder", { path: "D" });
+    await f.mock.invoke("save_note", { path: "D/a.md", text: "元\n", bom: false, expected: null });
+    return f.open("D/a.md");
+  }
+
+  /** ディスクで 2 つの名前を変える（モックの通知は届けない）。 */
+  function renameOnDisk(): void {
+    f.mute = true;
+    f.mock.externalRename("D", "E");
+    f.mock.externalRename("E/a.md", "E/f.md");
+    f.mute = false;
+  }
+
+  function send(changes: readonly VaultChange[]): void {
+    f.manager.handleVaultChanged({ session: must(f.mock.session), changes: [...changes] });
+  }
+
+  async function sendAll(): Promise<void> {
+    for (const changes of events) {
+      send(changes);
+      await tick();
+    }
+    await f.manager.settleExternal();
+  }
+
+  it("保存済みのタブの帯は、最後の名前を示す", async () => {
+    const a = await openNote();
+    renameOnDisk();
+    await sendAll();
+    expect(f.notices.get(a)).toEqual(finalNotice);
+    expect(f.doc(a).externalChange).toBe(true);
+    expect(f.doc(a).path).toBe("D/a.md");
+    expect(f.text(a)).toBe("元\n");
+  });
+
+  it("未保存の変更があるタブの帯も、保存で尋ねる消失の選択も、最後の名前を示す", async () => {
+    const a = await openNote();
+    f.type(a, 0, "自分");
+    renameOnDisk();
+    await sendAll();
+    expect(f.notices.get(a)).toEqual(finalNotice);
+    await tick(2000);
+    await tick();
+    expect(f.doc(a).phase).toBe("missing");
+    expect(f.ui.missings.map((m) => m.movedTo)).toEqual(["E/f.md"]);
+    expect(f.text(a)).toBe("自分元\n");
+  });
+
+  it("未保存の変更があり、「外部で変更された」の帯が先に出ているときも、最後の名前に替わる", async () => {
+    const a = await openNote();
+    f.type(a, 0, "自分");
+    f.mock.externalWrite("D/a.md", "外部\n");
+    await tick();
+    expect(f.notices.get(a)?.kind).toBe("modified");
+    renameOnDisk();
+    await sendAll();
+    expect(f.notices.get(a)).toEqual(finalNotice);
+  });
+
+  it("保存済みのタブに「外部で変更された」の帯が先に出ているとき（読めなかったとき）も、最後の名前に替わる", async () => {
+    const a = await openNote();
+    f.mock.failNext("read_note", { kind: "io", path: "D/a.md", message: "共有違反" });
+    f.mock.externalWrite("D/a.md", "外部\n");
+    await tick();
+    expect(f.notices.get(a)?.kind).toBe("modified");
+    renameOnDisk();
+    await sendAll();
+    expect(f.notices.get(a)).toEqual(finalNotice);
+  });
+
+  it("保存の途中に届いても、保存が消失で終わった後の帯と消失の選択は、最後の名前を示す", async () => {
+    const a = await openNote();
+    f.hold = true;
+    f.type(a, 0, "自分");
+    const saving = f.manager.saveFront();
+    await tick();
+    renameOnDisk();
+    for (const changes of events) send(changes);
+    await tick();
+    f.release();
+    await saving;
+    await tick();
+    await f.manager.settleExternal();
+    await tick();
+    expect(f.doc(a).phase).toBe("missing");
+    expect(f.notices.get(a)).toEqual(finalNotice);
+    expect(f.ui.missings.map((m) => m.movedTo)).toEqual(["E/f.md"]);
+  });
+});
+
+describe("移動先を示す帯が出ているタブに、移動先の名前変更が届いた", () => {
+  /** `D/a.md` を開き、外部の名前変更を、モックのディスクと通知の両方で順に行う。 */
+  async function openAndRename(...renames: readonly (readonly [VaultPath, VaultPath])[]): Promise<DocId> {
+    await f.mock.invoke("create_folder", { path: "D" });
+    await f.mock.invoke("save_note", { path: "D/a.md", text: "元\n", bom: false, expected: null });
+    const a = await f.open("D/a.md");
+    for (const [from, to] of renames) await renameTo(from, to);
+    return a;
+  }
+
+  async function renameTo(from: VaultPath, to: VaultPath): Promise<void> {
+    f.mock.externalRename(from, to);
+    await tick();
+    await f.manager.settleExternal();
+  }
+
+  it("帯を閉じた後なら、帯を出し直さない", async () => {
+    const a = await openAndRename(["D", "E"]);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+    f.manager.dismissNotice(a);
+    await renameTo("E/a.md", "E/f.md");
+    expect(f.notices.get(a)).toBeNull();
+    expect(f.doc(a).externalChange).toBe(false);
+  });
+
+  it("移動先と関係の無い名前変更では、帯を変えない", async () => {
+    const a = await openAndRename(["D", "E"]);
+    await f.mock.invoke("save_note", { path: "E/a.md.md", text: "別\n", bom: false, expected: null });
+    await renameTo("E/a.md.md", "E/z.md");
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+  });
+
+  it("元のパスに戻ったら、帯を消す", async () => {
+    const a = await openAndRename(["D", "E"], ["E/a.md", "E/f.md"], ["E/f.md", "E/a.md"], ["E", "D"]);
+    expect(f.notices.get(a)).toBeNull();
+    expect(f.doc(a).externalChange).toBe(false);
+    expect(f.text(a)).toBe("元\n");
+  });
+});

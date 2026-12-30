@@ -625,6 +625,91 @@ fn repro_rename_folder_then_child() {
     );
 }
 
+/// フォルダの名前を変え、続けて中のノートの名前を変えたときに届く `vault-changed` の列を数えて書き出す。
+/// 列は 1 行の JSON で、外側の配列の 1 つが 1 回の `vault-changed` の `changes` である。更新日時は回ごとに
+/// 違うので、数えるときは `T` に置き換える。画面の側の試験（`src/lib/editor/save/manager.test.ts`）は、この列を
+/// 保存管理に渡す。「起きた」は、`modified` を除いた列が、2 つの `renamed` と違う回である
+fn count_events_of_folder_rename_then_child_rename(name: &str, computed: bool) {
+    let expected = [
+        renamed("D", "E", EntryKind::Folder, ChangeOrigin::External),
+        renamed("E/a.md", "E/f.md", EntryKind::Note, ChangeOrigin::External),
+    ];
+    let sequences: Mutex<std::collections::BTreeMap<String, usize>> = Mutex::default();
+    run_trials(
+        name,
+        spread(&[0, 50, 150, 300, 1000, 3000]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "v0");
+            let mut rig = Rig::open(sb);
+            if computed {
+                warm(&rig, "D/a.md");
+            }
+            rig.act();
+            rig.mark("外部：D -> E");
+            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.mark("外部：E/a.md -> E/f.md");
+            fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+            rig.idle();
+            let mut events: Vec<Vec<VaultChange>> = rig
+                .recorder
+                .events()
+                .into_iter()
+                .skip(rig.act_event)
+                .filter_map(|e| match e {
+                    Event::Changed(list) => Some(list),
+                    Event::Rescan(_) => None,
+                })
+                .collect();
+            let note = serde_json::to_string(&events).unwrap();
+            for change in events.iter_mut().flatten() {
+                if let VaultChange::Modified { fingerprint, .. } = change {
+                    fingerprint.modified = "T".to_string();
+                }
+            }
+            let key = format!(
+                "遅れ {}: {}",
+                trial.label,
+                serde_json::to_string(&events).unwrap()
+            );
+            *lock(&sequences).entry(key).or_default() += 1;
+            let mut others = events.concat();
+            others.retain(|c| !matches!(c, VaultChange::Modified { .. }));
+            Outcome {
+                hit: others != expected,
+                note,
+                log: rig.dump(all),
+            }
+        },
+    );
+    println!("届いた列と回数：");
+    for (key, count) in lock(&sequences).iter() {
+        println!("{count} 回  {key}");
+    }
+}
+
+/// 索引がノートを読み終えた後（写しの指紋が計算済み）の列
+#[test]
+#[ignore = "WX7：本物の監視で通知の列を記録する"]
+fn repro_events_of_folder_rename_then_child_rename() {
+    count_events_of_folder_rename_then_child_rename(
+        "通知の列：フォルダの名前を変え、続けて中のノートの名前を変える（指紋が計算済み。外部の操作だけ）",
+        true,
+    );
+}
+
+/// 索引がノートを読む前（写しの指紋が未計算）の列
+#[test]
+#[ignore = "WX7：本物の監視で通知の列を記録する"]
+fn repro_events_of_folder_rename_then_uncomputed_child_rename() {
+    count_events_of_folder_rename_then_child_rename(
+        "通知の列：フォルダの名前を変え、続けて中のノートの名前を変える（指紋が未計算。外部の操作だけ）",
+        false,
+    );
+}
+
 /// フォルダの中のノートを書き換えた直後に、フォルダの名前を変える
 #[test]
 #[ignore = "WX1F：本物の監視で再現を試す"]

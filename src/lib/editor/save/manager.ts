@@ -18,6 +18,7 @@ import { hasUnsavedChanges, type DocState, type DocumentsStore } from "../../sto
 import type { DocId, TabsStore } from "../../stores/tabs.svelte";
 import { tabTitle } from "../../stores/tabs.svelte";
 import { beginSaveAs, type RelocateContext } from "../../stores/relocate";
+import { isUnderVaultPath } from "../../stores/paths";
 import type {
   Fingerprint,
   MovedNote,
@@ -916,6 +917,7 @@ export class SaveManager {
             const to = change.to + tab.path.slice(change.from.length);
             this.#queueExternal(docId, session, tab.path, (n) => this.#onExternalGone(docId, n, "renamed", to));
           }
+          this.#followMovedNotices(session, change.from, change.to, from);
           // 移動先（配下を含む）にファイルが現れた（消失中のタブなら「再び現れた」。O3）。
           // 大文字・小文字だけの名前変更で移動元と重なるタブは、移動元としてだけ扱う（これまでどおり）
           for (const tab of this.#d.tabs.findUnder(change.to)) {
@@ -974,6 +976,28 @@ export class SaveManager {
       .finally(() => {
         s.pending.delete(notice);
       });
+  }
+
+  /**
+   * 移動先を示す帯が出ているタブの移動先（配下を含む）の名前が、もう一度変わったら、帯の移動先を新しい名前にする。
+   * タブのパスは元の名前のままなので、2 つ目の renamed の旧名からはタブを見つけられないからである。
+   * - 帯は前の通知の処理が出すので、タブの処理の列に入れて、その後で見る。タブのパスのファイルについての通知では
+   *   ないので、通知の世代は進めない（進めると、進行中の読み込み直しの応答を捨ててしまう）。
+   * - 帯が閉じられているか、ファイルが再び現れていれば何もしない。移動先がタブのパスに戻るときは、再出現の処理に任せる。
+   * - except は、同じ通知で移動元として扱ったタブ。
+   */
+  #followMovedNotices(session: number, from: VaultPath, to: VaultPath, except: readonly { readonly docId: DocId }[]): void {
+    for (const [docId, s] of this.#external) {
+      if (except.some((t) => t.docId === docId)) continue;
+      s.queue = s.queue.then(() => {
+        const doc = this.#d.documents.get(docId);
+        const notice = this.#d.notices.get(docId);
+        if (!doc || !s.gone || this.#d.vaultSession() !== session) return;
+        if (notice?.kind !== "renamed" || notice.to === null || !isUnderVaultPath(notice.to, from)) return;
+        const next = to + notice.to.slice(from.length);
+        if (!sameVaultPath(next, doc.path)) this.#d.notices.set(docId, "renamed", next);
+      });
+    }
   }
 
   /**
