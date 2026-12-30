@@ -82,7 +82,7 @@
 //! 「あふれ・エラーで走査し直す」ができないので、同じ API（`ReadDirectoryChangesW`）を既存の依存
 //! `windows-sys` で直接呼ぶ。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -674,15 +674,7 @@ impl Batch {
 
     /// 記録に出てきたパス（走査し直す間に届いたものを照合から外し、後で当てはめるため）
     fn touched(&self, into: &mut Touched) {
-        for op in &self.ops {
-            match op {
-                Op::Path(p) | Op::Tree(p) => into.add(p),
-                Op::Rename(a, b) => {
-                    into.add(a);
-                    into.add(b);
-                }
-            }
-        }
+        into.add_ops(&self.ops);
         if let Some(old) = &self.pending_old {
             into.add(old);
         }
@@ -700,6 +692,18 @@ impl Touched {
     fn add(&mut self, rel: &str) {
         if self.keys.insert(key(rel)) {
             self.rels.push(rel.to_string());
+        }
+    }
+
+    fn add_ops(&mut self, ops: &[Op]) {
+        for op in ops {
+            match op {
+                Op::Path(p) | Op::Tree(p) => self.add(p),
+                Op::Rename(a, b) => {
+                    self.add(a);
+                    self.add(b);
+                }
+            }
         }
     }
 }
@@ -789,6 +793,18 @@ fn covered(k: &str, set: &HashSet<String>) -> bool {
         }
     }
     false
+}
+
+/// 短い名前（8.3 形式）の形か。NTFS が自動で付ける短い名前は、`~` と数字で終わる 8 文字までの名前と、
+/// 3 文字までの拡張子からなる。同じ形の長い名前もあるので、短い名前であることの証明にはならない
+fn looks_like_short_name(name: &str) -> bool {
+    let (base, ext) = name.split_once('.').unwrap_or((name, ""));
+    base.chars().count() <= 8
+        && ext.chars().count() <= 3
+        && !ext.contains('.')
+        && base.rsplit_once('~').is_some_and(|(_, number)| {
+            !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// 親のパスたち（浅い順。自分は含まない）
@@ -926,6 +942,9 @@ fn filter_app_change(change: VaultChange) -> Option<VaultChange> {
 struct Out {
     changes: Vec<VaultChange>,
     deferred: Vec<Op>,
+    /// 短い名前の形の記録のパス。列の処理を終えた後に、親フォルダの直下を写しと比べる
+    /// （[`Worker::remove_missing_children`]）
+    short_names: Vec<String>,
 }
 
 impl Out {
@@ -1244,8 +1263,168 @@ impl Worker {
                 }
             }
         }
+        self.remove_missing_children(&mut out);
         self.emit(out.changes);
         out.deferred
+    }
+
+    /// 短い名前（8.3 形式）の形の記録の親フォルダの直下を読み、写しにあってディスクに無い項目を照合する。
+    /// 短い名前のパスで消された（名前を変えられた・移された）項目は、記録から長い名前が分からないため。
+    /// 列の処理をすべて終えた後に呼ぶ。先に呼ぶと、同じまとめの後ろにある名前変更の組の旧名を消して、組を崩す
+    fn remove_missing_children(&mut self, out: &mut Out) {
+        // 実体の親フォルダ → その親フォルダを指していた記録のパス
+        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for rel in std::mem::take(&mut out.short_names) {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if parent.is_empty() {
+                parents.entry(String::new()).or_default().push(rel);
+                continue;
+            }
+            // 親の名前も短いことがあるので、実体の綴りにする
+            match self.probe(parent) {
+                Ok(found) => {
+                    let k = found
+                        .as_ref()
+                        .map_or_else(|| key(parent), |f| f.entry.path.key());
+                    let known = self
+                        .snapshot
+                        .get(&k)
+                        .is_some_and(|e| e.kind == EntryKind::Folder);
+                    let tries = self.retries.get(&key(&rel)).copied().unwrap_or(0);
+                    match found {
+                        // 親の名前も短く、写しのどのフォルダか分からない：名前を変えられた途中なら、元の名前に戻った
+                        // ときに見つかる。消えたフォルダはもう見つからないので、上限まで調べ直したら終える
+                        None if !known
+                            && tries < MAX_RETRIES
+                            && parent.split('/').any(looks_like_short_name) =>
+                        {
+                            self.retry(&rel, &io::ErrorKind::NotFound.into(), out);
+                        }
+                        // 写しでフォルダでない（無い・ファイル）：直下の項目も写しに無い
+                        _ if !known => self.settled_short_name(&rel),
+                        Some(f) if f.entry.kind == EntryKind::Folder => {
+                            parents.entry(f.entry.path.0).or_default().push(rel);
+                        }
+                        // 写しにあるフォルダが見つからない：名前を変えられた途中かもしれない（すぐに元の名前へ戻ると、
+                        // 親の記録では配下を調べない）。写しからフォルダが消えるか、また見つかるまで調べ直す
+                        _ => self.retry(&rel, &io::ErrorKind::NotFound.into(), out),
+                    }
+                }
+                Err(err) => self.retry(&rel, &err, out),
+            }
+        }
+        let mut missing: Vec<(String, String)> = Vec::new();
+        for (parent, rels) in parents {
+            match self.missing_children(&parent) {
+                Ok(list) => {
+                    for rel in &rels {
+                        self.settled_short_name(rel);
+                    }
+                    missing.extend(list.into_iter().map(|m| (m, rels[0].clone())));
+                }
+                // 記録のパスのまま調べ直す。親の `Tree` にすると、次のまとめの先頭で配下を比べ、後ろにある
+                // 名前変更の組を崩す
+                Err(err) => {
+                    for rel in &rels {
+                        self.retry(rel, &err, out);
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        // まだ処理していない記録や後回しの処理に出てくるパスは、その処理に任せる（名前変更の組を崩さない）
+        let mut pending = self.drain_touched();
+        pending.add_ops(&out.deferred);
+        // 親フォルダが出てくるだけでは任せない。フォルダの `Path` は配下を調べないからである（直下を読むと、親の
+        // 変更の記録が届くことがある）
+        let whole = self.pending_whole(&out.deferred);
+        for (rel, record) in missing {
+            let k = key(&rel);
+            if pending.keys.contains(&k) {
+                continue;
+            }
+            if covered(&k, &whole) {
+                // 親の名前変更か、親の配下の照合が残っている。先に消すと組を崩すので、その後で比べ直す（名前を
+                // 変えて戻したときなど、残っている処理が配下を調べないことがある）
+                if !out
+                    .deferred
+                    .iter()
+                    .any(|op| matches!(op, Op::Path(p) if *p == record))
+                {
+                    out.deferred.push(Op::Path(record));
+                }
+                continue;
+            }
+            self.reconcile(&rel, out);
+        }
+    }
+
+    /// 短い名前の形の記録の、親フォルダの直下の比較が済んだ（要らないと分かった）ので、そのキーを解く。
+    /// 記録のパスのファイルが写しにあるなら、短い形の名前は実体の名前である。そのキーは、ほかのファイルと同じく
+    /// `reconcile` と `check_modified` が解く（ここで解くと、ゆっくりの調べ直しに残っている処理まで消す）
+    fn settled_short_name(&mut self, rel: &str) {
+        let k = key(rel);
+        let is_file = self
+            .snapshot
+            .get(&k)
+            .is_some_and(|e| e.kind != EntryKind::Folder);
+        if !is_file {
+            self.settled(&k);
+        }
+    }
+
+    /// まだ処理していない記録と処理（`deferred` を含む）のうち、名前変更と配下の照合（`Op::Tree`）のパスのキー
+    fn pending_whole(&self, deferred: &[Op]) -> HashSet<String> {
+        let mut whole: HashSet<String> = HashSet::new();
+        for op in self.batch.ops.iter().chain(deferred) {
+            match op {
+                Op::Path(_) => {}
+                Op::Tree(p) => {
+                    whole.insert(key(p));
+                }
+                Op::Rename(a, b) => {
+                    whole.insert(key(a));
+                    whole.insert(key(b));
+                }
+            }
+        }
+        whole.extend(self.batch.pending_old.as_deref().map(key));
+        for msg in &self.backlog {
+            if let Msg::Raw(Raw::Changes(list)) = msg {
+                whole.extend(
+                    list.iter()
+                        .filter(|c| matches!(c.action, Action::RenamedOld | Action::RenamedNew))
+                        .map(|c| key(&c.rel)),
+                );
+            }
+        }
+        whole
+    }
+
+    /// 写しにある `parent` の直下の項目のうち、ディスクの `parent` の直下に名前が無いもの
+    fn missing_children(&self, parent: &str) -> io::Result<Vec<String>> {
+        let mut names: HashSet<String> = HashSet::new();
+        for item in fs::read_dir(self.real_path(parent))? {
+            names.insert(key(&item?.file_name().to_string_lossy()));
+        }
+        let prefix = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", key(parent))
+        };
+        let mut missing: Vec<String> = self
+            .snapshot
+            .iter()
+            .filter(|(k, _)| {
+                k.strip_prefix(prefix.as_str())
+                    .is_some_and(|name| !name.contains('/') && !names.contains(name))
+            })
+            .map(|(_, e)| e.path.0.clone())
+            .collect();
+        missing.sort();
+        Ok(missing)
     }
 
     /// 変更を送る。送り先（索引の更新）が読んだノートの指紋で、写しの未計算の SHA-256 を埋める（O2）
@@ -1598,6 +1777,13 @@ impl Worker {
             out.deferred.push(Op::Path(rel.to_string()));
             return;
         }
+        let by_short_name =
+            !self.snapshot.contains_key(&key(rel)) && rel.split('/').any(looks_like_short_name);
+        if by_short_name {
+            // 短い名前で届いた記録かもしれない。消えた項目の長い名前は記録から分からないので、後で親の直下を
+            // 比べる。ファイルが見つかったときも比べる（消えた項目の短い名前を、別の項目が引き継いでいることがある）
+            out.short_names.push(rel.to_string());
+        }
         if !found
             .as_ref()
             .is_some_and(|f| f.entry.kind == EntryKind::Folder)
@@ -1630,8 +1816,14 @@ impl Worker {
         }
         if !is_file {
             // ファイルは内容を確かめたとき（check_modified）に消す（写しに加えたファイルの未解決のキーは、上で解く）
-            self.settled(&k);
-            self.settled(&key(rel));
+            // 短い名前の形で届いたパスのキーは、親フォルダの直下を比べられたときに消す
+            let by_rel = key(rel);
+            if k != by_rel {
+                self.settled(&k);
+            }
+            if !by_short_name {
+                self.settled(&by_rel);
+            }
         }
     }
 

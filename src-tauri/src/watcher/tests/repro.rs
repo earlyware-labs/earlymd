@@ -309,7 +309,10 @@ impl Rig {
         let result = rename_entry_watched(&self.vault, &args, &self.watchers);
         let text = match &result {
             Ok(_) => "成功".to_string(),
-            Err(err) => format!("失敗 {err:?}"),
+            Err(err) => {
+                APP_FAILURES.fetch_add(1, Ordering::SeqCst);
+                format!("失敗 {err:?}")
+            }
         };
         self.mark(&format!("アプリの名前変更 {from} -> {to}：{text}"));
         text
@@ -329,6 +332,9 @@ impl Rig {
     fn app_create_folder(&self, rel: &str) {
         let op = self.app_begin(rel);
         let result = create_folder_watched(&self.vault, &vp(rel), op);
+        if result.is_err() {
+            APP_FAILURES.fetch_add(1, Ordering::SeqCst);
+        }
         self.mark(&format!("アプリのフォルダの作成 {rel}：{result:?}"));
     }
 
@@ -345,7 +351,10 @@ impl Rig {
         let text = match &result {
             Ok(SaveOutcome::Saved { .. }) => "保存した".to_string(),
             Ok(_) => "保存しなかった（競合など）".to_string(),
-            Err(err) => format!("失敗 {err:?}"),
+            Err(err) => {
+                APP_FAILURES.fetch_add(1, Ordering::SeqCst);
+                format!("失敗 {err:?}")
+            }
         };
         self.mark(&format!("アプリの保存 {rel}：{text}"));
     }
@@ -378,6 +387,10 @@ struct Outcome {
     note: String,
     log: String,
 }
+
+/// 今の形で失敗したアプリの操作の数。失敗した回は形の前提を満たさないので、回数と一緒に書き出す
+/// （保存しなかった（競合など）回は、それを試す形があるので数えない。試験は 1 つずつ流す）
+static APP_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// 決めた遅れを、合わせて `WX1F_N` 回（既定 200 回）になるように順に並べる
 fn spread(delays_ms: &[u64]) -> Vec<Trial> {
@@ -414,6 +427,7 @@ fn run_trials(
     let started = Instant::now();
     let limit = started + Duration::from_secs(600);
     let next = AtomicUsize::new(0);
+    APP_FAILURES.store(0, Ordering::SeqCst);
     let results: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -450,6 +464,10 @@ fn run_trials(
     println!(
         "合計: {all_hits}/{all} 回（{:.0} 秒、{threads} スレッド）",
         started.elapsed().as_secs_f64()
+    );
+    println!(
+        "アプリの操作の失敗: {} 回",
+        APP_FAILURES.load(Ordering::SeqCst)
     );
     let hit_delays: Vec<String> = results
         .iter()
@@ -1144,13 +1162,11 @@ fn repro_operations_through_a_short_name() {
             sb.write(long, "v0");
             let mut rig = Rig::open(sb);
             let short = short_name(&rig.sb.path(long));
-            if short.is_empty() || short.eq_ignore_ascii_case(long) {
-                return Outcome {
-                    hit: false,
-                    note: "このドライブでは短い名前が作られない。試せない".into(),
-                    log: String::new(),
-                };
-            }
+            // 短い名前が作られないドライブでは試せない。「起きなかった」に数えず、試験を落とす
+            assert!(
+                !short.is_empty() && !short.eq_ignore_ascii_case(long),
+                "このドライブでは短い名前が作られない"
+            );
             rig.act();
             rig.mark(&format!("外部：短い名前 {short} のパスで{}", trial.label));
             let via = rig.sb.path(&short);
@@ -1172,6 +1188,150 @@ fn repro_operations_through_a_short_name() {
                 };
             }
             finish_by_list(&rig)
+        },
+    );
+}
+
+/// まとめの時刻の前後に、フォルダの中のノートを短い名前のパスで消し、同じフォルダに別のノートを作る。
+/// フォルダ自身の変更の記録が、次のまとめに残ることがある（WX2 で追加）
+#[test]
+#[ignore = "WX2：本物の監視で再現を試す"]
+fn repro_short_name_removal_in_a_folder_at_the_batch_boundary() {
+    run_trials(
+        "短い名前：まとめの時刻の前後に、フォルダの中のノートを短い名前のパスで消す",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let long = "dir/long name of a note.md";
+            let sb = Sandbox::new();
+            sb.write(long, "v0");
+            sb.write("t.md", "t");
+            let mut rig = Rig::open(sb);
+            let short = short_name(&rig.sb.path(long));
+            assert!(short.contains('~'), "このドライブでは短い名前が作られない");
+            rig.act();
+            rig.mark("外部：t.md を書き換える（まとめが始まる）");
+            rig.sb.write("t.md", "t-edited");
+            sleep_us(trial.delay_us);
+            rig.mark(&format!("外部：短い名前 dir/{short} のパスで消す"));
+            fs::remove_file(rig.sb.path(&format!("dir/{short}"))).unwrap();
+            rig.mark("外部：dir/z.md を作る");
+            rig.sb.write("dir/z.md", "z");
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// まとめの時刻の前後に、フォルダの中のノートを短い名前のパスで消し、フォルダの名前を変えてすぐに戻す（WX2 で追加）
+#[test]
+#[ignore = "WX2：本物の監視で再現を試す"]
+fn repro_short_name_removal_then_folder_renamed_back() {
+    run_trials(
+        "短い名前：まとめの時刻の前後に、短い名前のパスで消し、親フォルダの名前を変えて戻す",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let long = "dir/long name of a note.md";
+            let sb = Sandbox::new();
+            sb.write(long, "v0");
+            sb.write("t.md", "t");
+            let mut rig = Rig::open(sb);
+            let short = short_name(&rig.sb.path(long));
+            assert!(short.contains('~'), "このドライブでは短い名前が作られない");
+            rig.act();
+            rig.mark("外部：t.md を書き換える（まとめが始まる）");
+            rig.sb.write("t.md", "t-edited");
+            sleep_us(trial.delay_us);
+            rig.mark(&format!("外部：短い名前 dir/{short} のパスで消す"));
+            fs::remove_file(rig.sb.path(&format!("dir/{short}"))).unwrap();
+            for (from, to) in [("dir", "tmp"), ("tmp", "dir")] {
+                rig.mark(&format!("外部：{from} -> {to}"));
+                // 処理役がフォルダを読んでいる間は名前を変えられないことがあるので、できるまで繰り返す
+                assert!(
+                    wait_until(LONG, || fs::rename(rig.sb.path(from), rig.sb.path(to))
+                        .is_ok()),
+                    "フォルダの名前を変えられない"
+                );
+            }
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// 上と同じ操作で、親フォルダも短い名前のパスで指す（WX2 で追加）
+#[test]
+#[ignore = "WX2：本物の監視で再現を試す"]
+fn repro_short_name_removal_through_a_short_folder_name_then_renamed_back() {
+    run_trials(
+        "短い名前：まとめの時刻の前後に、親フォルダも短い名前のパスで消し、親フォルダの名前を変えて戻す",
+        sweep(190_000, 215_000),
+        threads(),
+        |trial| {
+            let folder = "long name of a folder";
+            let sb = Sandbox::new();
+            sb.write(&format!("{folder}/x.md"), "v0");
+            sb.write(&format!("{folder}/keep.md"), "v0");
+            sb.write("t.md", "t");
+            let mut rig = Rig::open(sb);
+            let short = short_name(&rig.sb.path(folder));
+            assert!(short.contains('~'), "このドライブでは短い名前が作られない");
+            rig.act();
+            rig.mark("外部：t.md を書き換える（まとめが始まる）");
+            rig.sb.write("t.md", "t-edited");
+            sleep_us(trial.delay_us);
+            rig.mark(&format!("外部：短い名前 {short}/x.md のパスで消す"));
+            fs::remove_file(rig.sb.path(&format!("{short}/x.md"))).unwrap();
+            for (from, to) in [(folder, "tmp"), ("tmp", folder)] {
+                rig.mark(&format!("外部：{from} -> {to}"));
+                // 処理役がフォルダを読んでいる間は名前を変えられないことがあるので、できるまで繰り返す
+                assert!(
+                    wait_until(LONG, || fs::rename(rig.sb.path(from), rig.sb.path(to))
+                        .is_ok()),
+                    "フォルダの名前を変えられない"
+                );
+            }
+            finish_by_list(&rig)
+        },
+    );
+}
+
+/// 短い名前のパスで消した後、親フォルダを 300 ミリ秒の間だけ共有なしで開いて中身を読めなくし、放した直後に
+/// 同じフォルダの別のノートの名前を変える（WX2 で追加）
+#[test]
+#[ignore = "WX2：本物の監視で再現を試す"]
+fn repro_short_name_removal_in_a_locked_folder_then_rename() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    run_trials(
+        "短い名前：親フォルダを読めない間に照合が来て、放した直後に別のノートの名前を変える",
+        spread(&[300]),
+        threads(),
+        |trial| {
+            let long = "dir/long name of a note.md";
+            let sb = Sandbox::new();
+            sb.write(long, "v0");
+            sb.write("dir/a.md", "a");
+            let mut rig = Rig::open(sb);
+            let short = short_name(&rig.sb.path(long));
+            assert!(short.contains('~'), "このドライブでは短い名前が作られない");
+            rig.act();
+            rig.mark(&format!("外部：短い名前 dir/{short} のパスで消す"));
+            fs::remove_file(rig.sb.path(&format!("dir/{short}"))).unwrap();
+            rig.mark("外部：dir を共有なしで開く");
+            let held = fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(rig.sb.path("dir"))
+                .unwrap();
+            sleep_us(trial.delay_us);
+            drop(held);
+            rig.mark("外部：dir を放し、dir/a.md -> dir/b.md");
+            fs::rename(rig.sb.path("dir/a.md"), rig.sb.path("dir/b.md")).unwrap();
+            finish_by_rename(&rig, "dir/a.md", "dir/b.md")
         },
     );
 }
