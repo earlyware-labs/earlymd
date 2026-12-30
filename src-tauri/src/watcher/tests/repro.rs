@@ -625,15 +625,19 @@ fn repro_rename_folder_then_child() {
     );
 }
 
-/// フォルダの名前を変え、続けて中のノートの名前を変えたときに届く `vault-changed` の列を数えて書き出す。
-/// 列は 1 行の JSON で、外側の配列の 1 つが 1 回の `vault-changed` の `changes` である。更新日時は回ごとに
-/// 違うので、数えるときは `T` に置き換える。画面の側の試験（`src/lib/editor/save/manager.test.ts`）は、この列を
-/// 保存管理に渡す。「起きた」は、`modified` を除いた列が、2 つの `renamed` と違う回である
-fn count_events_of_folder_rename_then_child_rename(name: &str, computed: bool) {
-    let expected = [
-        renamed("D", "E", EntryKind::Folder, ChangeOrigin::External),
-        renamed("E/a.md", "E/f.md", EntryKind::Note, ChangeOrigin::External),
-    ];
+/// `D/a.md` のある Vault で外部の操作をしたときに届く `vault-changed` の列を、数えて書き出す。
+///
+/// - 列は 1 行の JSON で、外側の配列の 1 つが 1 回の `vault-changed` の `changes` である。更新日時は回ごとに
+///   違うので、数えるときは `T` に置き換える。作成日時は、記録役（`Recorder::events`）が空にしている。
+/// - 画面の側の試験（`src/lib/editor/save/manager.test.ts`）は、この列を保存管理に渡す。
+/// - `computed` が真なら、操作の前に写しの指紋を計算済みにする（索引がノートを読み終えた後にあたる）。
+/// - `hit` には、`modified` を除いた変更を、届いた順に渡す
+fn count_events(
+    name: &str,
+    computed: bool,
+    act: impl Fn(&Rig, u64) + Sync,
+    hit: impl Fn(&[VaultChange]) -> bool + Sync,
+) {
     let sequences: Mutex<std::collections::BTreeMap<String, usize>> = Mutex::default();
     run_trials(
         name,
@@ -647,11 +651,7 @@ fn count_events_of_folder_rename_then_child_rename(name: &str, computed: bool) {
                 warm(&rig, "D/a.md");
             }
             rig.act();
-            rig.mark("外部：D -> E");
-            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
-            sleep_us(trial.delay_us);
-            rig.mark("外部：E/a.md -> E/f.md");
-            fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+            act(&rig, trial.delay_us);
             rig.idle();
             let mut events: Vec<Vec<VaultChange>> = rig
                 .recorder
@@ -678,7 +678,7 @@ fn count_events_of_folder_rename_then_child_rename(name: &str, computed: bool) {
             let mut others = events.concat();
             others.retain(|c| !matches!(c, VaultChange::Modified { .. }));
             Outcome {
-                hit: others != expected,
+                hit: hit(&others),
                 note,
                 log: rig.dump(all),
             }
@@ -690,23 +690,134 @@ fn count_events_of_folder_rename_then_child_rename(name: &str, computed: bool) {
     }
 }
 
-/// 索引がノートを読み終えた後（写しの指紋が計算済み）の列
+/// フォルダの名前を変え、続けて中のノートの名前を変える
+fn rename_folder_then_child(rig: &Rig, delay_us: u64) {
+    rig.mark("外部：D -> E");
+    fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+    sleep_us(delay_us);
+    rig.mark("外部：E/a.md -> E/f.md");
+    fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+}
+
+/// 2 つの `renamed` がこの順に届いた列と違うか
+fn is_not_two_renames(others: &[VaultChange]) -> bool {
+    others
+        != [
+            renamed("D", "E", EntryKind::Folder, ChangeOrigin::External),
+            renamed("E/a.md", "E/f.md", EntryKind::Note, ChangeOrigin::External),
+        ]
+}
+
+/// 索引がノートを読み終えた後（写しの指紋が計算済み）の列。「起きた」は、2 つの `renamed` と違う回である
 #[test]
 #[ignore = "WX7：本物の監視で通知の列を記録する"]
 fn repro_events_of_folder_rename_then_child_rename() {
-    count_events_of_folder_rename_then_child_rename(
+    count_events(
         "通知の列：フォルダの名前を変え、続けて中のノートの名前を変える（指紋が計算済み。外部の操作だけ）",
         true,
+        rename_folder_then_child,
+        is_not_two_renames,
     );
 }
 
-/// 索引がノートを読む前（写しの指紋が未計算）の列
+/// 索引がノートを読む前（写しの指紋が未計算）の列。「起きた」は、2 つの `renamed` と違う回である
 #[test]
 #[ignore = "WX7：本物の監視で通知の列を記録する"]
 fn repro_events_of_folder_rename_then_uncomputed_child_rename() {
-    count_events_of_folder_rename_then_child_rename(
+    count_events(
         "通知の列：フォルダの名前を変え、続けて中のノートの名前を変える（指紋が未計算。外部の操作だけ）",
         false,
+        rename_folder_then_child,
+        is_not_two_renames,
+    );
+}
+
+/// フォルダの名前を変えた後、中のノートを消し、同じ名前の別のノートを作って、その名前を変える。
+/// 「起きた」は、移動先の `removed` が届いた後に、同じ名前からの `renamed` が届いた回である
+/// （帯の移動先をパスだけで追うと、別のノートの名前を示す）
+#[test]
+#[ignore = "WX7：本物の監視で通知の列を記録する"]
+fn repro_events_of_moved_note_replaced_by_another_then_renamed() {
+    count_events(
+        "通知の列：名前が変わったフォルダの中のノートを別のノートに入れ替え、その名前を変える（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            rig.mark("外部：D -> E");
+            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            sleep_us(delay_us);
+            rig.mark("外部：E/a.md を消す");
+            fs::remove_file(rig.sb.path("E/a.md")).unwrap();
+            sleep_us(delay_us);
+            rig.mark("外部：別のノートを E/a.md に作る");
+            rig.sb.write("E/a.md", "another");
+            sleep_us(delay_us);
+            rig.mark("外部：E/a.md -> E/f.md");
+            fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+        },
+        |others| {
+            let removed = others
+                .iter()
+                .position(|c| matches!(c, VaultChange::Removed { path, .. } if path.0 == "E/a.md"));
+            let renamed = others.iter().position(
+                |c| matches!(c, VaultChange::Renamed { from, .. } if from.0 == "E/a.md"),
+            );
+            matches!((removed, renamed), (Some(a), Some(b)) if a < b)
+        },
+    );
+}
+
+/// フォルダの名前を変えた後、外部が中のノートを消し、その通知が届く前にアプリが `put` で同じ名前の別のノートを
+/// 置く。その後に外部が名前を変える。「起きた」は、`E/a.md` の `removed` が届かずに、`E/a.md` からの
+/// `renamed` が届いた回である
+fn count_events_of_app_replacing_a_moved_note(name: &str, put: impl Fn(&Rig) + Sync) {
+    count_events(
+        name,
+        true,
+        |rig, delay_us| {
+            rig.mark("外部：b.md を作る");
+            rig.sb.write("b.md", "another");
+            sleep_us(1_000_000);
+            rig.mark("外部：D -> E");
+            fs::rename(rig.sb.path("D"), rig.sb.path("E")).unwrap();
+            sleep_us(delay_us);
+            rig.mark("外部：E/a.md を消す");
+            fs::remove_file(rig.sb.path("E/a.md")).unwrap();
+            put(rig);
+            sleep_us(delay_us);
+            rig.mark("外部：E/a.md -> E/f.md");
+            fs::rename(rig.sb.path("E/a.md"), rig.sb.path("E/f.md")).unwrap();
+        },
+        |others| {
+            let removed = others
+                .iter()
+                .any(|c| matches!(c, VaultChange::Removed { path, .. } if path.0 == "E/a.md"));
+            let renamed = others
+                .iter()
+                .any(|c| matches!(c, VaultChange::Renamed { from, .. } if from.0 == "E/a.md"));
+            renamed && !removed
+        },
+    );
+}
+
+/// アプリが、別のノートを名前変更で置く
+#[test]
+#[ignore = "WX7：本物の監視で通知の列を記録する"]
+fn repro_events_of_app_move_onto_a_removed_moved_note_then_renamed() {
+    count_events_of_app_replacing_a_moved_note(
+        "通知の列：名前が変わったフォルダの中で消えたノートの名前へ、アプリが別のノートを動かし、外部がその名前を変える",
+        |rig| {
+            rig.app_rename("b.md", "E/a.md");
+        },
+    );
+}
+
+/// アプリが、新しいノートの保存で置く
+#[test]
+#[ignore = "WX7：本物の監視で通知の列を記録する"]
+fn repro_events_of_app_save_onto_a_removed_moved_note_then_renamed() {
+    count_events_of_app_replacing_a_moved_note(
+        "通知の列：名前が変わったフォルダの中で消えたノートの名前で、アプリが別のノートを保存し、外部がその名前を変える",
+        |rig| rig.app_save("E/a.md", "another", None),
     );
 }
 

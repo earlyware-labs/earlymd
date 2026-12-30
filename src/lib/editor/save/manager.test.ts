@@ -2380,7 +2380,7 @@ const UNCOMPUTED = {
  * `D` → `E`、続けて `E/a.md` → `E/f.md` と外部で名前を変えたときに、本物の監視から届いた `vault-changed` の列。
  * 外側の配列の 1 つが、1 回の `vault-changed` の `changes` である。`src-tauri/src/watcher/tests/repro.rs` の
  * `repro_events_of_folder_rename_then_child_rename` と `repro_events_of_folder_rename_then_uncomputed_child_rename` が
- * 書き出したものを写した。400 回とも、この 4 通りのどれかだった。
+ * 書き出したものを写した。400 回とも、この 4 通りのどれかだった。作成日時は、書き出す側が空にしている。
  */
 const FOLDER_THEN_CHILD: readonly { readonly name: string; readonly events: readonly VaultChange[][] }[] = [
   {
@@ -2544,6 +2544,41 @@ describe("移動先を示す帯が出ているタブに、移動先の名前変�
     const a = await openAndRename(["D", "E"]);
     await f.mock.invoke("save_note", { path: "E/a.md.md", text: "別\n", bom: false, expected: null });
     await renameTo("E/a.md.md", "E/z.md");
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+  });
+
+  it("移動先の上のフォルダの名前が変わったら、配下のパスを保って追う", async () => {
+    const a = await openAndRename(["D", "E"], ["E", "F"]);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "F/a.md" });
+    expect(f.doc(a).path).toBe("D/a.md");
+  });
+
+  it("移動先が消えた後に、同じ名前の別のノートの名前が変わっても、そのノートを追わない", async () => {
+    const a = await openAndRename(["D", "E"]);
+    f.mock.externalRemove("E/a.md");
+    f.mock.externalWrite("E/a.md", "別のノート\n");
+    await renameTo("E/a.md", "E/f.md");
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+  });
+
+  it("移動先のフォルダごと消えた後に、同じ名前の別のノートの名前が変わっても、そのノートを追わない", async () => {
+    const a = await openAndRename(["D", "E"]);
+    f.mock.externalRemove("E");
+    f.mock.externalWrite("E/a.md", "別のノート\n");
+    await renameTo("E/a.md", "E/f.md");
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+  });
+
+  it.each<VaultChange>([
+    { type: "removed", path: "E/a.md", kind: "note", origin: "app" },
+    { type: "renamed", from: "E", to: "G", kind: "folder", origin: "app" },
+  ])("アプリの操作（$type）で移動先が無くなった後も、同じ名前の別のノートを追わない", async (change) => {
+    const a = await openAndRename(["D", "E"]);
+    const session = must(f.mock.session);
+    const next: VaultChange = { type: "renamed", from: "E/a.md", to: "E/f.md", kind: "note", origin: "external" };
+    for (const c of [change, next]) f.manager.handleVaultChanged({ session, changes: [c] });
+    await tick();
+    await f.manager.settleExternal();
     expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
   });
 

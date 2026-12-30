@@ -150,6 +150,8 @@ type BlockedResolution = "resolved" | "unresolved" | "discard";
  *   再出現を読んで確かめた）、アプリで付け替えたとき・別名で保存したときだけ。再出現の通知を受けただけでは外さない
  *   （読み込み直しが後の通知で無効になっても、消失の解消を後の通知の処理に引き継ぐ。フォルダの移動先に目的のノートが
  *   無い場合も外さない）。
+ * - movedTo（追っている移動先）：移動先を示す帯に出したパス。移動先の名前がもう一度変わったら、帯と一緒に替える。
+ *   移動先の項目が無くなったと分かったら null にする（帯はそのまま。同じ名前で作られた別のノートを追わないように）。
  * - queue：外部変更の処理をタブごとに受けた順に 1 つずつ行う（削除の処理が保存の終わりを待つ間に、作成の処理が
  *   先に走らないように）。
  * - pending：受けたがまだ処理を終えていない通知（O3）。アプリでの移動（E8）でタブを付け替えたら、
@@ -159,6 +161,7 @@ interface ExternalState {
   generation: number;
   retarget: number;
   gone: boolean;
+  movedTo: VaultPath | null;
   queue: Promise<void>;
   pending: Set<ExternalNotice>;
 }
@@ -894,6 +897,9 @@ export class SaveManager {
     const session = payload.session;
     if (session !== this.#d.vaultSession()) return;
     for (const change of payload.changes) {
+      // 帯の移動先の項目が無くなった（アプリで名前を変えたときも、帯は替えずに追うのをやめる）
+      if (change.type === "removed") this.#forgetMovedTarget(session, change.path);
+      else if (change.type === "renamed" && change.origin !== "external") this.#forgetMovedTarget(session, change.from);
       if (change.origin !== "external") continue;
       switch (change.type) {
         case "modified": {
@@ -945,7 +951,7 @@ export class SaveManager {
   #externalState(docId: DocId): ExternalState {
     let s = this.#external.get(docId);
     if (!s) {
-      s = { generation: 0, retarget: 0, gone: false, queue: Promise.resolve(), pending: new Set() };
+      s = { generation: 0, retarget: 0, gone: false, movedTo: null, queue: Promise.resolve(), pending: new Set() };
       this.#external.set(docId, s);
     }
     return s;
@@ -983,7 +989,8 @@ export class SaveManager {
    * タブのパスは元の名前のままなので、2 つ目の renamed の旧名からはタブを見つけられないからである。
    * - 帯は前の通知の処理が出すので、タブの処理の列に入れて、その後で見る。タブのパスのファイルについての通知では
    *   ないので、通知の世代は進めない（進めると、進行中の読み込み直しの応答を捨ててしまう）。
-   * - 帯が閉じられているか、ファイルが再び現れていれば何もしない。移動先がタブのパスに戻るときは、再出現の処理に任せる。
+   * - 帯が閉じられているか、ファイルが再び現れているか、移動先の項目が無くなっていれば何もしない（#forgetMovedTarget）。
+   *   移動先がタブのパスに戻るときは、再出現の処理に任せる。
    * - except は、同じ通知で移動元として扱ったタブ。
    */
   #followMovedNotices(session: number, from: VaultPath, to: VaultPath, except: readonly { readonly docId: DocId }[]): void {
@@ -991,11 +998,24 @@ export class SaveManager {
       if (except.some((t) => t.docId === docId)) continue;
       s.queue = s.queue.then(() => {
         const doc = this.#d.documents.get(docId);
-        const notice = this.#d.notices.get(docId);
         if (!doc || !s.gone || this.#d.vaultSession() !== session) return;
-        if (notice?.kind !== "renamed" || notice.to === null || !isUnderVaultPath(notice.to, from)) return;
-        const next = to + notice.to.slice(from.length);
-        if (!sameVaultPath(next, doc.path)) this.#d.notices.set(docId, "renamed", next);
+        if (this.#d.notices.get(docId)?.kind !== "renamed") return;
+        if (s.movedTo === null || !isUnderVaultPath(s.movedTo, from)) return;
+        const next = to + s.movedTo.slice(from.length);
+        if (!sameVaultPath(next, doc.path)) this.#markExternal(docId, "renamed", next);
+      });
+    }
+  }
+
+  /**
+   * path かその配下が帯の移動先なら、移動先を追うのをやめる。帯の表示は変えない。
+   * その後に同じ名前で作られた項目は別のノートかもしれないので、その名前変更に帯を合わせない。
+   */
+  #forgetMovedTarget(session: number, path: VaultPath): void {
+    for (const s of this.#external.values()) {
+      s.queue = s.queue.then(() => {
+        if (this.#d.vaultSession() !== session) return;
+        if (s.movedTo !== null && isUnderVaultPath(s.movedTo, path)) s.movedTo = null;
       });
     }
   }
@@ -1264,6 +1284,7 @@ export class SaveManager {
 
   #markExternal(docId: DocId, kind: "modified" | "removed" | "renamed", to: VaultPath | null = null): void {
     if (!this.#d.documents.get(docId)) return;
+    this.#externalState(docId).movedTo = to;
     this.#d.notices.set(docId, kind, to);
     this.#d.documents.setExternalChange(docId, true);
   }
