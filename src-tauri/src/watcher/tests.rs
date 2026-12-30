@@ -4779,14 +4779,10 @@ fn queue_added_file_keeps_its_waiting_slow_retry() {
     assert_eq!(unresolved(&d), ["dir/x.md"]);
     assert_eq!(d.recorder.finished(), 0);
 
-    // 同じ名前の空のフォルダに入れ替わる（子の記録は届かない）
-    fs::remove_dir_all(sb.path("dir")).unwrap();
-    fs::create_dir(sb.path("dir")).unwrap();
+    // 記録が届かないまま消える（フォルダの記録だけが届く。削除の記録ではないので、配下は比べない）
+    fs::remove_file(sb.path("dir/x.md")).unwrap();
     d.recorder.clear();
-    d.send(
-        records(&[(Action::Removed, "dir"), (Action::Added, "dir")]),
-        1000,
-    );
+    d.send(change(Action::Modified, "dir"), 1000);
     d.tick(1200);
     assert_eq!(d.recorder.count(), 0);
     d.tick(5000);
@@ -5479,6 +5475,383 @@ fn short_name_with_a_locked_parent_is_retried() {
     );
     assert!(d.worker.retries.is_empty());
     assert_eq!(d.recorder.finished(), 0);
+}
+
+// ───────────── 同じ名前のフォルダが使い直されたとき（WX4） ─────────────
+
+/// フォルダ `rel` をノート保管フォルダの外へ移し、中身が `files` の別のフォルダを同じ名前で移し入れる
+fn swap_folder(sb: &Sandbox, rel: &str, files: &[(&str, &str)]) {
+    let incoming = sb.base.join("outside/incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    for (name, text) in files {
+        fs::write(incoming.join(name), text).unwrap();
+    }
+    fs::rename(sb.path(rel), sb.base.join("outside/old")).unwrap();
+    fs::rename(incoming, sb.path(rel)).unwrap();
+}
+
+/// フォルダを共有なしで開く（持っている間は中身を読めない）
+#[cfg(windows)]
+fn hold_folder(path: &std::path::Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap()
+}
+
+/// 写しが、ディスクの一覧と同じか
+fn assert_snapshot_is_actual(d: &Driven) {
+    assert_eq!(Model::new(&snapshot_entries(d)), actual(&d.vault));
+}
+
+/// 本物の監視で、フォルダが同じ名前の別のフォルダに入れ替わると、古い配下の削除と新しい配下の追加が届く
+#[cfg(windows)]
+#[test]
+fn folder_replaced_by_another_of_the_same_name_is_compared() {
+    let sb = Sandbox::new();
+    sb.write("P/old.md", "old");
+    let (vault, watchers, recorder, entries) = open_watched(&sb, Options::default());
+    swap_folder(&sb, "P", &[("new.md", "new")]);
+    settle_idle(&watchers, &recorder);
+    assert_eq!(Model::replay(&entries, &recorder), actual(&vault));
+}
+
+/// 削除の記録が届いたフォルダが同じ名前で見つかったら、配下を比べる。同じ名前のノートは内容も比べる
+#[test]
+fn removed_record_of_a_present_folder_compares_its_contents() {
+    let sb = Sandbox::new();
+    sb.write("P/old.md", "old");
+    sb.write("P/same.md", "before");
+    let mut d = Driven::installed(&sb);
+    swap_folder(&sb, "P", &[("new.md", "new"), ("same.md", "after")]);
+    d.send(
+        records(&[
+            (Action::Modified, "P"),
+            (Action::Removed, "P"),
+            (Action::Added, "P"),
+        ]),
+        0,
+    );
+    d.tick(200);
+    let changes = d.recorder.changes();
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    assert_eq!(changes[0], ext_removed("P/old.md", EntryKind::Note));
+    assert!(changes.contains(&ext_created("P/new.md", EntryKind::Note)));
+    assert!(changes.contains(&ext_modified(&sb, "P/same.md")));
+    assert_snapshot_is_actual(&d);
+    assert!(d.worker.batch.is_empty());
+    assert!(d.worker.left.is_empty());
+}
+
+/// 削除か旧名の記録が無ければ、フォルダの記録では配下を読まない
+#[test]
+fn other_records_of_a_folder_do_not_compare_its_contents() {
+    let sb = Sandbox::new();
+    sb.write("P/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    d.worker.fingerprint_reads = 0;
+    d.send(records(&[(Action::Modified, "P"), (Action::Added, "P")]), 0);
+    d.tick(200);
+    assert_eq!(d.worker.fingerprint_reads, 0);
+    // 削除の記録でも、フォルダが無くなっていれば `removed` 1 件で終わる
+    fs::rename(sb.path("P"), sb.base.join("outside/old")).unwrap();
+    d.send(change(Action::Removed, "P"), 300);
+    d.tick(500);
+    assert_eq!(d.recorder.changes(), [ext_removed("P", EntryKind::Folder)]);
+    assert!(d.worker.left.is_empty());
+}
+
+/// 外へ移したフォルダの名前に、綴りの違う別のフォルダが入ったときも、配下を比べる
+#[test]
+fn folder_replaced_by_another_in_a_different_case_is_compared() {
+    let sb = Sandbox::new();
+    sb.write("P/old.md", "old");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("P"), sb.base.join("outside/old")).unwrap();
+    sb.write("p/new.md", "new");
+    d.send(records(&[(Action::Removed, "P"), (Action::Added, "p")]), 0);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            renamed("P", "p", EntryKind::Folder, ChangeOrigin::External),
+            ext_removed("p/old.md", EntryKind::Note),
+            ext_created("p/new.md", EntryKind::Note),
+        ]
+    );
+    assert_snapshot_is_actual(&d);
+}
+
+/// 配下の比較は、同じまとめの後ろにある名前変更の組と、受け口に残っている組を崩さない
+#[test]
+fn comparing_a_replaced_folder_keeps_rename_pairs() {
+    for queued in [false, true] {
+        let sb = Sandbox::new();
+        sb.write("P/a.md", "a");
+        sb.write("P/gone.md", "g");
+        let mut d = Driven::installed(&sb);
+        // P の名前を変えて戻す間に gone.md が消え、その後で a.md の名前が変わった
+        fs::remove_file(sb.path("P/gone.md")).unwrap();
+        fs::rename(sb.path("P/a.md"), sb.path("P/b.md")).unwrap();
+        d.send(renamed_pair("P", "T"), 0);
+        d.send(renamed_pair("T", "P"), 0);
+        let pair = renamed_pair("P/a.md", "P/b.md");
+        if queued {
+            d.tx.send(Msg::Raw(pair)).unwrap();
+        } else {
+            d.send(pair, 10);
+        }
+        d.tick(200);
+        if queued {
+            assert_eq!(d.recorder.changes(), []);
+            assert_eq!(ops_text(&d.worker.batch.ops), [r#"Replaced("P")"#]);
+            d.pump(210);
+            d.tick(400);
+        }
+        assert_eq!(
+            d.recorder.changes(),
+            [
+                renamed("P/a.md", "P/b.md", EntryKind::Note, ChangeOrigin::External),
+                ext_removed("P/gone.md", EntryKind::Note),
+            ],
+            "{queued}"
+        );
+        assert_snapshot_is_actual(&d);
+        assert!(d.worker.batch.is_empty());
+    }
+}
+
+/// 替わったフォルダの中身を読めないときは、列の処理の後に比べる形のまま調べ直す。上限を超えたらゆっくりの調べ直しに
+/// 入り、再走査の途中なら、比べるまで `finished` を送らない
+#[cfg(windows)]
+#[test]
+fn unreadable_replaced_folder_is_compared_later() {
+    let sb = Sandbox::new();
+    sb.write("P/old.md", "old");
+    sb.write("P/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    swap_folder(&sb, "P", &[("new.md", "new"), ("a.md", "a")]);
+    let held = hold_folder(&sb.path("P"));
+    set_unresolved(&mut d, &[]);
+    d.worker
+        .retries
+        .insert(Worker::tree_key("P"), MAX_RETRIES - 1);
+    d.send(records(&[(Action::Removed, "P"), (Action::Added, "P")]), 0);
+    d.tick(200);
+    assert_eq!(d.recorder.changes(), []);
+    assert_eq!(ops_text(&d.worker.batch.ops), [r#"Replaced("P")"#]);
+    d.tick(400);
+    assert_eq!(ops_text_of_stale(&d), [r#"Replaced("P")"#]);
+    assert_eq!(unresolved(&d), [Worker::tree_key("P")]);
+    assert_eq!(d.recorder.finished(), 0);
+    // 読めるようになった後の記録で比べる。先に届いた名前変更の組は崩さない
+    drop(held);
+    fs::rename(sb.path("P/a.md"), sb.path("P/b.md")).unwrap();
+    d.send(renamed_pair("P/a.md", "P/b.md"), 500);
+    d.send(change(Action::Removed, "P"), 500);
+    d.tick(700);
+    let changes = d.recorder.changes();
+    assert_eq!(
+        changes[0],
+        renamed("P/a.md", "P/b.md", EntryKind::Note, ChangeOrigin::External)
+    );
+    assert!(changes.contains(&ext_removed("P/old.md", EntryKind::Note)));
+    assert!(changes.contains(&ext_created("P/new.md", EntryKind::Note)));
+    assert_snapshot_is_actual(&d);
+    assert!(d.worker.retries.is_empty());
+    assert!(d.worker.stale.is_empty());
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// ゆっくりの調べ直しに入った比較は、新しい記録が無くても、時刻になって読めれば終わる
+#[cfg(windows)]
+#[test]
+fn slow_retry_compares_the_replaced_folder() {
+    let sb = Sandbox::new();
+    sb.write("P/old.md", "old");
+    let mut d = Driven::installed(&sb);
+    swap_folder(&sb, "P", &[("new.md", "new")]);
+    let held = hold_folder(&sb.path("P"));
+    set_unresolved(&mut d, &[]);
+    d.worker.retries.insert(Worker::tree_key("P"), MAX_RETRIES);
+    d.send(records(&[(Action::Removed, "P"), (Action::Added, "P")]), 0);
+    d.tick(200);
+    assert_eq!(ops_text_of_stale(&d), [r#"Replaced("P")"#]);
+    assert_eq!(d.recorder.finished(), 0);
+    drop(held);
+    // 5 秒は、調べ直しに入った実際の時刻から数える
+    d.tick(60_000);
+    assert_eq!(
+        changes_before_finished(&d.recorder.events()),
+        [
+            ext_removed("P/old.md", EntryKind::Note),
+            ext_created("P/new.md", EntryKind::Note),
+        ]
+    );
+    assert_snapshot_is_actual(&d);
+    assert!(d.worker.retries.is_empty());
+    assert!(d.worker.stale.is_empty());
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 替わったフォルダの中に、読めない子フォルダがあるとき。写しに無い子・写しではファイルだった子・写しにある子・
+/// 綴りだけが違う子のどれも、読めるようになれば配下まで一覧に合う
+#[cfg(windows)]
+#[test]
+fn unreadable_child_of_a_replaced_folder_is_compared_later() {
+    for old_child in [
+        None,
+        Some("P/sub"),
+        Some("P/sub/old.md"),
+        Some("P/Sub/old.md"),
+    ] {
+        let sb = Sandbox::new();
+        sb.write("P/keep.md", "k");
+        if let Some(rel) = old_child {
+            sb.write(rel, "old");
+        }
+        let mut d = Driven::installed(&sb);
+        let entries = d.vault.scan().unwrap().entries;
+        swap_folder(&sb, "P", &[("new.md", "new")]);
+        sb.write("P/sub/n.md", "n");
+        let held = hold_folder(&sb.path("P/sub"));
+        d.send(records(&[(Action::Removed, "P"), (Action::Added, "P")]), 0);
+        d.tick(200);
+        let changes = d.recorder.changes();
+        assert!(changes.contains(&ext_removed("P/keep.md", EntryKind::Note)));
+        assert!(changes.contains(&ext_created("P/new.md", EntryKind::Note)));
+        assert!(!d.worker.batch.is_empty(), "{old_child:?}");
+        drop(held);
+        d.tick(400);
+        assert_snapshot_is_actual(&d);
+        assert_eq!(Model::replay(&entries, &d.recorder), actual(&d.vault));
+        assert!(d.worker.batch.is_empty(), "{old_child:?}");
+        assert!(d.worker.retries.is_empty(), "{old_child:?}");
+    }
+}
+
+/// 外部で消えたフォルダと同じ名前でアプリがフォルダを作ると、古い配下の `removed`（外部）を、アプリの `created` の
+/// 前に送る。照合がフォルダを読む直前にアプリが作ったとき（差し込み口）も、古い配下は残らない
+#[test]
+fn app_folder_with_the_name_of_a_removed_folder_drops_the_old_contents() {
+    for in_gap in [false, true] {
+        let sb = Sandbox::new();
+        sb.write("P/x.md", "x");
+        sb.write("P/sub/y.md", "y");
+        let mut d = Driven::installed(&sb);
+        fs::rename(sb.path("P"), sb.base.join("outside/old")).unwrap();
+        let app = VaultChange::Created {
+            path: vp("P"),
+            kind: EntryKind::Folder,
+            origin: ChangeOrigin::App,
+            modified: None,
+            created: None,
+        };
+        let create = {
+            let (shared, tx) = (Arc::clone(&d.worker.shared), d.tx.clone());
+            let (dir, app) = (sb.path("P"), app.clone());
+            move || {
+                let op = begin_op(&shared, &tx, &["P"]);
+                fs::create_dir(dir).unwrap();
+                op.app_changes(vec![app], vec![]);
+            }
+        };
+        d.send(change(Action::Removed, "P"), 0);
+        if in_gap {
+            let fired = d.gap_once(Gap::Reconcile, "P", create);
+            d.tick(200);
+            assert!(fired.load(Ordering::SeqCst));
+            assert_eq!(d.recorder.changes(), []);
+            d.pump(210);
+        } else {
+            create();
+            d.pump(50);
+        }
+        let expected = [
+            ext_removed("P/sub", EntryKind::Folder),
+            ext_removed("P/x.md", EntryKind::Note),
+            app,
+        ];
+        assert_eq!(d.recorder.changes(), expected, "{in_gap}");
+        d.send(change(Action::Added, "P"), 220);
+        d.tick(500);
+        assert_eq!(d.recorder.changes(), expected, "{in_gap}");
+        assert_snapshot_is_actual(&d);
+        assert!(d.worker.batch.is_empty());
+    }
+}
+
+/// 外部で消えたフォルダの名前へアプリがノートを動かしたときも同じ。移動先そのものの `removed` は送らない
+/// （画面のタブがもう移動先に付け替わっていると、消失として扱われる）
+#[test]
+fn app_move_onto_the_name_of_a_removed_folder_drops_the_old_contents() {
+    let sb = Sandbox::new();
+    sb.write("P.md/x.md", "x");
+    sb.write("q.md", "q");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("P.md"), sb.base.join("outside/old")).unwrap();
+    d.send(change(Action::Removed, "P.md"), 0);
+    d.app_rename(&sb, "q.md", "P.md")();
+    d.pump(50);
+    d.send(renamed_pair("q.md", "P.md"), 60);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [
+            ext_removed("P.md/x.md", EntryKind::Note),
+            renamed("q.md", "P.md", EntryKind::Note, ChangeOrigin::App),
+        ]
+    );
+    assert_snapshot_is_actual(&d);
+}
+
+/// 外部で消えたフォルダの名前へアプリがフォルダを動かしたときは、移動先の照合が古い配下を消す。動かした項目と同じ
+/// パスの `removed` は送らない（画面のタブがもう移動先に付け替わっていると、消失として扱われる）
+#[test]
+fn app_folder_move_onto_the_name_of_a_removed_folder_keeps_the_moved_paths() {
+    let sb = Sandbox::new();
+    sb.write("A/x.md", "a");
+    sb.write("B/x.md", "b");
+    sb.write("B/old.md", "old");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("B"), sb.base.join("outside/old")).unwrap();
+    d.send(change(Action::Removed, "B"), 0);
+    let op = d.begin(&["A", "B"]);
+    fs::rename(sb.path("A"), sb.path("B")).unwrap();
+    let app = renamed("A", "B", EntryKind::Folder, ChangeOrigin::App);
+    op.app_changes(vec![app.clone()], vec![]);
+    d.pump(50);
+    d.send(renamed_pair("A", "B"), 60);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [app, ext_removed("B/old.md", EntryKind::Note)]
+    );
+    assert_snapshot_is_actual(&d);
+}
+
+/// アプリの、大文字と小文字だけのフォルダの名前変更では、配下を消さない
+#[test]
+fn app_case_only_folder_rename_keeps_the_contents() {
+    let sb = Sandbox::new();
+    sb.write("work/a.md", "a");
+    let mut d = Driven::installed(&sb);
+    let op = d.begin(&["work", "Work"]);
+    fs::rename(sb.path("work"), sb.path("Work")).unwrap();
+    let app = renamed("work", "Work", EntryKind::Folder, ChangeOrigin::App);
+    op.app_changes(vec![app.clone()], vec![]);
+    d.pump(10);
+    d.send(renamed_pair("work", "Work"), 20);
+    d.tick(300);
+    assert_eq!(d.recorder.changes(), [app]);
+    assert_snapshot_is_actual(&d);
 }
 
 // WX1F：本物の監視での再現の試験（どれも `#[ignore]`）

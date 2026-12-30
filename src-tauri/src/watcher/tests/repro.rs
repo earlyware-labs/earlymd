@@ -1369,3 +1369,174 @@ fn repro_external_edit_of_a_child_then_app_rename_of_the_folder() {
         },
     );
 }
+
+/// フォルダの名前を変えてすぐに戻し、その直後に中のノートの名前を変える（WX4 で追加。フォルダの配下を比べる
+/// 直しが、後ろの名前変更の組を崩さないかを確かめる）
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_folder_renamed_back_then_child_renamed() {
+    run_trials(
+        "フォルダの名前を変えて戻した後に、中のノートの名前を変える（外部の操作だけ）",
+        spread(&[0, 50, 150, 200, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "a");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D -> T -> D");
+            fs::rename(rig.sb.path("D"), rig.sb.path("T")).unwrap();
+            fs::rename(rig.sb.path("T"), rig.sb.path("D")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.mark("外部：D/a.md -> D/b.md");
+            fs::rename(rig.sb.path("D/a.md"), rig.sb.path("D/b.md")).unwrap();
+            finish_by_rename(&rig, "D/a.md", "D/b.md")
+        },
+    );
+}
+
+/// フォルダの名前を変えて戻した後、そのフォルダを 300 ミリ秒の間だけ共有なしで開いて中身を読めなくし、放した
+/// 直後に中のノートの名前を変える（WX4 で追加）
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_folder_renamed_back_and_locked_then_child_renamed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    run_trials(
+        "名前を変えて戻したフォルダを読めない間に照合が来て、放した直後に中のノートの名前を変える",
+        spread(&[300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "a");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D -> T -> D");
+            fs::rename(rig.sb.path("D"), rig.sb.path("T")).unwrap();
+            fs::rename(rig.sb.path("T"), rig.sb.path("D")).unwrap();
+            rig.mark("外部：D を共有なしで開く");
+            let held = fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(rig.sb.path("D"))
+                .unwrap();
+            sleep_us(trial.delay_us);
+            drop(held);
+            rig.mark("外部：D を放し、D/a.md -> D/b.md");
+            fs::rename(rig.sb.path("D/a.md"), rig.sb.path("D/b.md")).unwrap();
+            finish_by_rename(&rig, "D/a.md", "D/b.md")
+        },
+    );
+}
+
+/// 外部で消えたフォルダの名前へ、アプリが、同じ名前のノートを持つフォルダを動かす（WX4 で追加）。動かしたノートの
+/// パスの `removed`（external）が届くと、もう付け替わったタブが消失として扱われるので、届いたら「起きた」とする
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_app_folder_move_onto_the_name_of_a_removed_folder() {
+    run_trials(
+        "外部で消えたフォルダの名前へ、照合の前にアプリがフォルダを動かす（動かしたノートの removed が届くか）",
+        spread(&[0, 10, 50, 150]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("A/x.md", "a");
+            sb.write("B/x.md", "b");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：フォルダ B を Vault の外へ移す");
+            rig.move_out("B", "old-B");
+            sleep_us(trial.delay_us);
+            rig.app_rename("A", "B");
+            rig.idle();
+            let gone = rig.changes().iter().any(|c| {
+                matches!(c, VaultChange::Removed { path, origin: ChangeOrigin::External, .. }
+                    if path.0 == "B/x.md")
+            });
+            Outcome {
+                hit: gone || !rig.list_matches(),
+                note: format!("動かしたノートの removed が届いたか：{gone}"),
+                log: rig.dump(all),
+            }
+        },
+    );
+}
+
+/// 再走査の途中で、ゆっくりの調べ直しに入った子フォルダの比較と、親フォルダの比較が同じまとめに入ると、
+/// `finished` が届かなくなるか（WX4 で追加）。読み取りの設定は製品の既定のままで、再走査は、
+/// 4 本のスレッドの書き込みであふれが起きたときだけ始まる。始まった回数も書き出す
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_parent_compared_with_a_slow_child_during_a_rescan() {
+    let trials = (0..env_number("WX1F_STORMS", 5) * 4)
+        .map(|i| {
+            let before = [10, 50, 100, 150][i % 4];
+            Trial {
+                label: format!("期限の {before} ms 前"),
+                // 1 回目の照合（200 ミリ秒後）から 25 回調べ直した後、5 秒で期限になる
+                delay_us: (200 + 25 * 200 + 5000 - before) * 1000,
+            }
+        })
+        .collect();
+    let rescans = AtomicUsize::new(0);
+    run_trials(
+        "再走査の途中：ゆっくりの調べ直しの子フォルダと、親フォルダの比較が同じまとめに入る",
+        trials,
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("P/sub/old.md", "old");
+            sb.write("held/k.md", "k");
+            fs::create_dir_all(sb.base.join("outside/incoming/sub")).unwrap();
+            fs::write(sb.base.join("outside/incoming/sub/new.md"), "new").unwrap();
+            for t in 0..4 {
+                fs::create_dir_all(sb.path(&format!("copied/t{t}"))).unwrap();
+            }
+            let mut rig = Rig::open_with(sb, Options::default(), false);
+            rig.act();
+            let other = hold_folder(&rig.sb.path("held"));
+            let until = Instant::now() + Duration::from_millis(500);
+            std::thread::scope(|scope| {
+                for t in 0..4 {
+                    let dir = rig.sb.path(&format!("copied/t{t}"));
+                    scope.spawn(move || {
+                        let mut i = 0;
+                        while Instant::now() < until {
+                            fs::write(dir.join(format!("copied-file-{i:06}.md")), "x").unwrap();
+                            i += 1;
+                        }
+                    });
+                }
+            });
+            rig.recorder.settle(Duration::from_millis(1500));
+            let rescanning = rig.watchers.is_rescanning();
+            if rescanning {
+                rescans.fetch_add(1, Ordering::SeqCst);
+            }
+            rig.mark("外部：P を入れ替え、P/sub を共有なしで開く");
+            rig.move_out("P", "old-P");
+            rig.move_in("incoming", "P");
+            let held = hold_folder(&rig.sb.path("P/sub"));
+            sleep_us(trial.delay_us);
+            drop(held);
+            rig.mark("外部：P/sub を放し、P -> T -> P");
+            fs::rename(rig.sb.path("P"), rig.sb.path("T")).unwrap();
+            fs::rename(rig.sb.path("T"), rig.sb.path("P")).unwrap();
+            drop(other);
+            let done = wait_until(Duration::from_secs(20), || {
+                std::thread::sleep(Duration::from_millis(200));
+                !rig.watchers.is_rescanning() && rig.list_matches()
+            });
+            Outcome {
+                hit: !done,
+                note: format!("再走査の途中だったか：{rescanning}。20 秒で片付いたか：{done}"),
+                log: rig.dump(|text| !text.starts_with("通知")),
+            }
+        },
+    );
+    println!("再走査が始まった回: {} 回", rescans.load(Ordering::SeqCst));
+}
