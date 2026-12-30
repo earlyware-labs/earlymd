@@ -5490,6 +5490,22 @@ fn swap_folder(sb: &Sandbox, rel: &str, files: &[(&str, &str)]) {
     fs::rename(incoming, sb.path(rel)).unwrap();
 }
 
+/// フォルダを共有なしで開く（持っている間は中身を読めない）
+#[cfg(windows)]
+fn hold_folder(path: &std::path::Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap()
+}
+
 /// 写しが、ディスクの一覧と同じか
 fn assert_snapshot_is_actual(d: &Driven) {
     assert_eq!(Model::new(&snapshot_entries(d)), actual(&d.vault));
@@ -5617,25 +5633,12 @@ fn comparing_a_replaced_folder_keeps_rename_pairs() {
 #[cfg(windows)]
 #[test]
 fn unreadable_replaced_folder_is_compared_later() {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    };
-
     let sb = Sandbox::new();
     sb.write("P/old.md", "old");
     sb.write("P/a.md", "a");
     let mut d = Driven::installed(&sb);
     swap_folder(&sb, "P", &[("new.md", "new"), ("a.md", "a")]);
-    let hold = || {
-        fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(sb.path("P"))
-            .unwrap()
-    };
-    let held = hold();
+    let held = hold_folder(&sb.path("P"));
     set_unresolved(&mut d, &[]);
     d.worker
         .retries
@@ -5665,6 +5668,66 @@ fn unreadable_replaced_folder_is_compared_later() {
     assert!(d.worker.retries.is_empty());
     assert!(d.worker.stale.is_empty());
     assert_eq!(d.recorder.finished(), 1);
+}
+
+/// ゆっくりの調べ直しに入った比較は、新しい記録が無くても、時刻になって読めれば終わる
+#[cfg(windows)]
+#[test]
+fn slow_retry_compares_the_replaced_folder() {
+    let sb = Sandbox::new();
+    sb.write("P/old.md", "old");
+    let mut d = Driven::installed(&sb);
+    swap_folder(&sb, "P", &[("new.md", "new")]);
+    let held = hold_folder(&sb.path("P"));
+    set_unresolved(&mut d, &[]);
+    d.worker.retries.insert(Worker::tree_key("P"), MAX_RETRIES);
+    d.send(records(&[(Action::Removed, "P"), (Action::Added, "P")]), 0);
+    d.tick(200);
+    assert_eq!(ops_text_of_stale(&d), [r#"Replaced("P")"#]);
+    assert_eq!(d.recorder.finished(), 0);
+    drop(held);
+    // 5 秒は、調べ直しに入った実際の時刻から数える
+    d.tick(60_000);
+    assert_eq!(
+        changes_before_finished(&d.recorder.events()),
+        [
+            ext_removed("P/old.md", EntryKind::Note),
+            ext_created("P/new.md", EntryKind::Note),
+        ]
+    );
+    assert_snapshot_is_actual(&d);
+    assert!(d.worker.retries.is_empty());
+    assert!(d.worker.stale.is_empty());
+    assert_eq!(d.recorder.finished(), 1);
+}
+
+/// 替わったフォルダの中に、読めない子フォルダがあるとき。写しに無い子・写しではファイルだった子・写しにある子の
+/// どれも、読めるようになれば配下まで一覧に合う
+#[cfg(windows)]
+#[test]
+fn unreadable_child_of_a_replaced_folder_is_compared_later() {
+    for old_child in [None, Some("P/sub"), Some("P/sub/old.md")] {
+        let sb = Sandbox::new();
+        sb.write("P/keep.md", "k");
+        if let Some(rel) = old_child {
+            sb.write(rel, "old");
+        }
+        let mut d = Driven::installed(&sb);
+        swap_folder(&sb, "P", &[("new.md", "new")]);
+        sb.write("P/sub/n.md", "n");
+        let held = hold_folder(&sb.path("P/sub"));
+        d.send(records(&[(Action::Removed, "P"), (Action::Added, "P")]), 0);
+        d.tick(200);
+        let changes = d.recorder.changes();
+        assert!(changes.contains(&ext_removed("P/keep.md", EntryKind::Note)));
+        assert!(changes.contains(&ext_created("P/new.md", EntryKind::Note)));
+        assert!(!d.worker.batch.is_empty(), "{old_child:?}");
+        drop(held);
+        d.tick(400);
+        assert_snapshot_is_actual(&d);
+        assert!(d.worker.batch.is_empty(), "{old_child:?}");
+        assert!(d.worker.retries.is_empty(), "{old_child:?}");
+    }
 }
 
 /// 外部で消えたフォルダと同じ名前でアプリがフォルダを作ると、古い配下の `removed`（外部）を、アプリの `created` の
@@ -5738,6 +5801,31 @@ fn app_move_onto_the_name_of_a_removed_folder_drops_the_old_contents() {
             ext_removed("P.md/x.md", EntryKind::Note),
             renamed("q.md", "P.md", EntryKind::Note, ChangeOrigin::App),
         ]
+    );
+    assert_snapshot_is_actual(&d);
+}
+
+/// 外部で消えたフォルダの名前へアプリがフォルダを動かしたときは、移動先の照合が古い配下を消す。動かした項目と同じ
+/// パスの `removed` は送らない（画面のタブがもう移動先に付け替わっていると、消失として扱われる）
+#[test]
+fn app_folder_move_onto_the_name_of_a_removed_folder_keeps_the_moved_paths() {
+    let sb = Sandbox::new();
+    sb.write("A/x.md", "a");
+    sb.write("B/x.md", "b");
+    sb.write("B/old.md", "old");
+    let mut d = Driven::installed(&sb);
+    fs::rename(sb.path("B"), sb.base.join("outside/old")).unwrap();
+    d.send(change(Action::Removed, "B"), 0);
+    let op = d.begin(&["A", "B"]);
+    fs::rename(sb.path("A"), sb.path("B")).unwrap();
+    let app = renamed("A", "B", EntryKind::Folder, ChangeOrigin::App);
+    op.app_changes(vec![app.clone()], vec![]);
+    d.pump(50);
+    d.send(renamed_pair("A", "B"), 60);
+    d.tick(200);
+    assert_eq!(
+        d.recorder.changes(),
+        [app, ext_removed("B/old.md", EntryKind::Note)]
     );
     assert_snapshot_is_actual(&d);
 }

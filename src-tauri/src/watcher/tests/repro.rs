@@ -1432,3 +1432,36 @@ fn repro_folder_renamed_back_and_locked_then_child_renamed() {
         },
     );
 }
+
+/// 外部で消えたフォルダの名前へ、アプリが、同じ名前のノートを持つフォルダを動かす（WX4 で追加）。動かしたノートの
+/// パスの `removed`（external）が届くと、もう付け替わったタブが消失として扱われるので、届いたら「起きた」とする
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_app_folder_move_onto_the_name_of_a_removed_folder() {
+    run_trials(
+        "外部で消えたフォルダの名前へ、照合の前にアプリがフォルダを動かす（動かしたノートの removed が届くか）",
+        spread(&[0, 10, 50, 150]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("A/x.md", "a");
+            sb.write("B/x.md", "b");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：フォルダ B を Vault の外へ移す");
+            rig.move_out("B", "old-B");
+            sleep_us(trial.delay_us);
+            rig.app_rename("A", "B");
+            rig.idle();
+            let gone = rig.changes().iter().any(|c| {
+                matches!(c, VaultChange::Removed { path, origin: ChangeOrigin::External, .. }
+                    if path.0 == "B/x.md")
+            });
+            Outcome {
+                hit: gone || !rig.list_matches(),
+                note: format!("動かしたノートの removed が届いたか：{gone}"),
+                log: rig.dump(all),
+            }
+        },
+    );
+}

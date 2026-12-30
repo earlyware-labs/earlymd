@@ -1353,16 +1353,26 @@ impl Worker {
             out.deferred.push(Op::Replaced(rel.to_string()));
             return;
         }
-        // 読めなかったフォルダの配下は写しを保ち、調べ直す
-        let skip: HashSet<String> = scan.unreadable.iter().map(VaultPath::key).collect();
         let err = io::Error::other("フォルダの中身を読めなかった");
-        for folder in &scan.unreadable {
-            self.retry_replaced(&folder.0, &err, out);
-        }
+        let skip: HashSet<String> = scan.unreadable.iter().map(VaultPath::key).collect();
         if skip.contains(&k) {
-            return;
+            return self.retry_replaced(rel, &err, out);
         }
         self.diff(Some(rel), scan.entries, &skip, out);
+        for folder in &scan.unreadable {
+            let known = self
+                .snapshot
+                .get(&folder.key())
+                .is_some_and(|e| e.kind == EntryKind::Folder);
+            if known {
+                // 読めなかったフォルダの配下は写しを保ち、調べ直す
+                self.retry_replaced(&folder.0, &err, out);
+            } else {
+                // 写しに無い（ファイルだった）フォルダは、`diff` が照合から外したので、ここで加える。中身は、
+                // 追加されたフォルダを読めなかったときと同じく調べ直す（[`Worker::add_tree`]）
+                self.reconcile(&folder.0, out);
+            }
+        }
         self.settled(&Self::tree_key(rel));
         self.forget_left(&k);
     }
@@ -2648,8 +2658,9 @@ impl Worker {
             }
             VaultChange::Removed { path, .. } => self.remove_tree(&path.key()),
             VaultChange::Renamed { from, to, kind, .. } => {
-                // 大文字・小文字だけの名前変更では、移動先の配下は動かした項目そのもの
-                if from.key() != to.key() {
+                // フォルダの移動先の配下は、この後の照合（[`Worker::finish`] が積む `Tree`）が比べる。ここで消すと、
+                // 動かした項目と同じパスの `removed` を送り、画面がもう付け替えたタブを消失として扱う
+                if *kind != EntryKind::Folder {
                     self.remove_leftovers(to, out);
                 }
                 self.move_tree(from, to);
