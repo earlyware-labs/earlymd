@@ -26,6 +26,8 @@ use super::*;
 use crate::fs_ops::entries::{create_folder_watched, rename_entry_watched};
 use crate::ipc::commands::RenameEntryArgs;
 
+pub(in crate::watcher) mod rescan;
+
 // ───────────── 準備 ─────────────
 
 /// 時刻（マイクロ秒）つきの出来事の記録
