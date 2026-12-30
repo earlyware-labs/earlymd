@@ -5876,13 +5876,16 @@ fn unresolved_folder_dropped_by_an_overflow_is_retried() {
     drop(held);
     let at = d.worker.stale_at.unwrap();
     assert!(d.worker.handle(Msg::Raw(Raw::Overflow), at));
+    let from = Instant::now();
     d.worker.tick(at);
     assert_eq!(unresolved(&d), [tree]);
     assert_eq!(ops_text_of_stale(&d), [r#"Replaced("D")"#]);
-    assert_eq!(d.worker.stale_at, Some(at + STALE_INTERVAL));
+    let again = d.worker.stale_at.unwrap();
+    // 5 秒は、入れ直した時から数える
+    assert!(from + STALE_INTERVAL <= again && again <= Instant::now() + STALE_INTERVAL);
     assert_eq!(d.recorder.finished(), 0);
 
-    d.worker.tick(at + STALE_INTERVAL);
+    d.worker.tick(again);
     assert_eq!(d.recorder.finished(), 1);
     assert!(!d.rescanning());
     assert_snapshot_is_actual(&d);
@@ -5911,7 +5914,8 @@ fn unresolved_child_compared_with_its_parent_is_retried() {
     assert_eq!(unresolved(&d), [tree]);
     assert_eq!(ops_text_of_stale(&d), [r#"Replaced("P/sub")"#]);
     assert_eq!(d.recorder.finished(), 0);
-    d.tick(5300);
+    let at = d.worker.stale_at.unwrap();
+    d.worker.tick(at);
     assert_eq!(d.recorder.finished(), 1);
     assert_eq!(d.recorder.changes(), []);
 }
@@ -5939,7 +5943,8 @@ fn every_kind_of_unresolved_key_is_retried() {
         one.tick(0);
         assert_eq!(unresolved(&one), [k]);
         assert_eq!(one.worker.stale.len(), 1, "{k:?}");
-        one.tick(5000);
+        let at = one.worker.stale_at.unwrap();
+        one.worker.tick(at);
         assert_eq!(one.recorder.finished(), 1, "{k:?}");
         assert_eq!(one.worker.next_wake(), None, "{k:?}");
         if k.starts_with("new") {
@@ -5980,7 +5985,8 @@ fn reserved_key_waits_until_it_can_be_read() {
     d.worker.probe_errors.insert("a.md".into());
     d.worker.deadline = Some(d.at(0));
     d.tick(0);
-    d.tick(5000);
+    let at = d.worker.stale_at.unwrap();
+    d.worker.tick(at);
     assert_eq!(ops_text_of_stale(&d), [r#"Path("a.md")"#]);
     assert_eq!(d.recorder.finished(), 0);
     d.worker.probe_errors.clear();

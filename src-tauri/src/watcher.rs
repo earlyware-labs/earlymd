@@ -1260,7 +1260,7 @@ impl Worker {
                 // 後当て・保留・読めなかったものがすべて片付いた
                 self.finish_rescan();
             } else {
-                self.reserve_unresolved(now);
+                self.reserve_unresolved();
             }
         }
         if !self.batch.is_empty() {
@@ -1273,7 +1273,7 @@ impl Worker {
     /// ゆっくりの調べ直しは、時刻になるとまとめに移る。そこであふれの印が付いていると、まとめごと捨てられる。
     /// 親フォルダの比較が、子フォルダの控えを消し、子の比較が行われないこともある。キーだけが残ると、`finished` を
     /// 送れない（設計書 8.5.1）。もう待っている処理と、その時刻は変えない
-    fn reserve_unresolved(&mut self, now: Instant) {
+    fn reserve_unresolved(&mut self) {
         let Some(rescan) = &self.rescan else {
             return;
         };
@@ -1298,8 +1298,13 @@ impl Worker {
                 // `Replaced` は写しに無いフォルダを調べないので、キーを解けない
                 _ => Op::Tree(rel),
             };
+            #[cfg(all(test, windows))]
+            if let Some(log) = self.shared.observation.get() {
+                lock(log).reserved.push(k.clone());
+            }
             self.stale.insert(k, op);
-            self.stale_at.get_or_insert(now + STALE_INTERVAL);
+            self.stale_at
+                .get_or_insert_with(|| Instant::now() + STALE_INTERVAL);
         }
     }
 

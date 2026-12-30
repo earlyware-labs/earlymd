@@ -26,9 +26,10 @@ pub(crate) struct Observation {
     stale_at: Option<Instant>,
     /// まとめかゆっくりの調べ直しに、処理が残っているか
     pending: bool,
-    /// 読めなかったのではないのに、期限の後もゆっくりの調べ直しに入っていた回数（処理を入れ直した回数）
-    reserved: usize,
-    retries: HashMap<String, u32>,
+    /// 処理を入れ直したキー（入れ直した順。[`Worker::reserve_unresolved`] が書く）
+    pub(in crate::watcher) reserved: Vec<String>,
+    /// 一度でも未解決になったキー
+    seen: HashSet<String>,
     snapshot: Vec<FileEntry>,
 }
 
@@ -65,17 +66,6 @@ impl Observation {
     }
 
     fn look(&mut self, w: &Worker) {
-        if let (Some(rescan), Some(before)) = (&w.rescan, self.stale_at) {
-            if w.stale_at.is_some_and(|at| at != before) {
-                self.reserved += rescan
-                    .unresolved
-                    .iter()
-                    .filter(|k| w.stale.contains_key(*k) && self.retries.contains_key(*k))
-                    .filter(|k| w.retries.get(*k) == self.retries.get(*k))
-                    .count();
-            }
-        }
-        self.retries = w.retries.clone();
         self.rescanning = w.rescan.is_some();
         self.unresolved = w
             .rescan
@@ -83,6 +73,7 @@ impl Observation {
             .flat_map(|r| r.unresolved.iter().cloned())
             .collect();
         self.unresolved.sort();
+        self.seen.extend(self.unresolved.iter().cloned());
         self.peak = self.peak.max(self.unresolved.len());
         self.stale = w.stale.values().map(|op| format!("{op:?}")).collect();
         self.stale_at = w.stale_at;
@@ -181,12 +172,14 @@ impl Opened {
         let disk = actual(&self.vault);
         let listed = Model::replay(&self.initial, &self.recorder) == disk;
         self.observe(|o| Outcome {
-            hit: o.rescanning,
+            // `started` に見合う `finished` が届いていなければ、起きた
+            hit: o.rescanning || starts != self.recorder.finished(),
             note: format!(
-                "終わり方：{}、あふれ {}、started {starts}、finished {}、未解決の最大 {}、残り {:?}、処理を入れ直した {} 回、写しが合う {}、一覧が合う {listed}{extra}",
+                "終わり方：{}、あふれ {}、started {starts}、finished {}、未解決の最大 {}、残り {:?}、処理を入れ直したキー {:?}、写しが合う {}、一覧が合う {listed}{extra}",
                 match (starts, o.rescanning, o.pending) {
                     (0, ..) => "再走査が始まらない",
-                    (_, false, _) => "届いた",
+                    (_, false, _) if starts == self.recorder.finished() => "届いた",
+                    (_, false, _) => "通知が足りない",
                     (_, true, false) => "処理が無い",
                     (_, true, true) => "時間切れ",
                 },
@@ -345,6 +338,7 @@ fn parent_with_slow_child(before: Duration, rounds: usize) -> Outcome {
     let held_key = Worker::tree_key("held");
     let waiting = started && wait_until(limit, || s.observe(|o| o.unresolved.contains(&held_key)));
     if !waiting {
+        drop(held);
         return s.close("、前提：再走査が始まらないか、held が未解決にならない");
     }
 
@@ -359,6 +353,7 @@ fn parent_with_slow_child(before: Duration, rounds: usize) -> Outcome {
         })
     });
     if !slow {
+        drop((sub, held));
         return s.close("、前提：P/sub の比較がゆっくりの調べ直しに入らない");
     }
     let mut handles = Some((sub, held));
@@ -374,6 +369,7 @@ fn parent_with_slow_child(before: Duration, rounds: usize) -> Outcome {
             at.is_some()
         });
         let Some(at) = at else {
+            drop(handles.take());
             return s.close("、前提：次の期限が無い");
         };
         std::thread::sleep((at - before).saturating_duration_since(Instant::now()));
@@ -430,6 +426,54 @@ fn repro_rescan_parent_compared_with_a_slow_child_repeatedly() {
         |trial| {
             let before = Duration::from_micros(trial.delay_us);
             note_all(&notes, trial, parent_with_slow_child(before, 3))
+        },
+    );
+    println!("{}", lock(&notes).join("\n"));
+}
+
+/// 再走査の途中で、フォルダを短い名前のパスで動かして戻し、すぐに読めなくしたとき、短い名前の配下のキーが
+/// 未解決に残って再走査が終わらなくなるか（外部の操作だけ。レビューの候補）
+#[test]
+#[ignore = "WX5：本物の監視で再現を試す"]
+fn repro_rescan_folder_moved_through_a_short_name() {
+    let notes = Mutex::default();
+    let trials = (0..env_number("WX1F_STORMS", 5) * 4)
+        .map(|_| Trial {
+            label: "短い名前のフォルダ".into(),
+            delay_us: 0,
+        })
+        .collect();
+    run_trials(
+        "再走査の途中で、フォルダを短い名前のパスで動かして戻す（製品の既定の設定）",
+        trials,
+        env_number("WX1F_THREADS", 10),
+        |trial| {
+            let sb = Sandbox::new();
+            let load = deep_folder(&sb);
+            sb.write("a long folder name/x.md", "x");
+            sb.write("held/k.md", "k");
+            let s = Opened::new(&sb);
+            let long = sb.path("a long folder name");
+            let short = short_name(&long);
+            let held = hold_folder(&sb.path("held"));
+            let started = (0..60).any(|_| {
+                burst(&load);
+                wait_until(Duration::from_millis(400), || s.watchers.is_rescanning())
+            });
+            pause(500);
+            move_path(sb.path(&short), sb.path("T"));
+            move_path(sb.path("T"), &long);
+            let folder = hold_folder(&long);
+            pause(12_000);
+            drop((folder, held));
+            let key = Worker::tree_key(&short);
+            let outcome = s.close("");
+            let seen = s.observe(|o| o.seen.contains(&key));
+            let note = format!(
+                "{}、短い名前 {short}、再走査が始まった {started}、短い名前の配下のキーが未解決になった {seen}",
+                outcome.note
+            );
+            note_all(&notes, trial, Outcome { note, ..outcome })
         },
     );
     println!("{}", lock(&notes).join("\n"));
