@@ -963,8 +963,10 @@ struct Out {
     /// この回に写しから消して `removed` を入れた項目（消した項目のキー → それと配下の写し）。後ろに、これを旧名と
     /// する名前変更の組があれば、消したことを取り消す（[`Worker::undo_split`]）
     gone: HashMap<String, Vec<(String, Entry)>>,
-    /// `changes` のそれぞれのパスのキー（名前変更は旧名と新名）。組ごとに変更をすべて見るので、先に求めておく
-    change_keys: Vec<(String, Option<String>)>,
+    /// パスのキー → それを直接変えた `changes` の位置（名前変更は旧名と新名の両方）
+    at: HashMap<String, Vec<usize>>,
+    /// パスのキー → それか配下を変えた `changes` の位置。組ごとに変更をすべて見ないように、先に引けるようにする
+    under: HashMap<String, Vec<usize>>,
     /// この回に後回しにした名前変更の組の、旧名と新名のキー
     waiting: HashSet<String>,
     /// `changes` のうち、取り消したものの位置。組ごとに詰め直さず、送るときに除く
@@ -973,12 +975,20 @@ struct Out {
 
 impl Out {
     fn push(&mut self, change: VaultChange) {
-        self.change_keys.push(match &change {
+        let i = self.changes.len();
+        let keys = match &change {
             VaultChange::Created { path, .. }
             | VaultChange::Modified { path, .. }
-            | VaultChange::Removed { path, .. } => (path.key(), None),
-            VaultChange::Renamed { from, to, .. } => (from.key(), Some(to.key())),
-        });
+            | VaultChange::Removed { path, .. } => vec![path.key()],
+            VaultChange::Renamed { from, to, .. } => vec![from.key(), to.key()],
+        };
+        for k in keys {
+            for ancestor in ancestors(&k) {
+                self.under.entry(ancestor).or_default().push(i);
+            }
+            self.under.entry(k.clone()).or_default().push(i);
+            self.at.entry(k).or_default().push(i);
+        }
         self.changes.push(change);
     }
 
@@ -1001,41 +1011,41 @@ impl Out {
         if !self.gone.contains_key(ka) {
             return None;
         }
-        let list = || self.changes.iter().zip(&self.change_keys);
-        let gone_at =
-            list().rposition(|(c, (k, _))| k == ka && matches!(c, VaultChange::Removed { .. }))?;
-        if self.dropped.contains(&gone_at) {
+        let live = |i: &usize| !self.dropped.contains(i);
+        // `k` を直接変えた最後の変更
+        let last = |k: &str| {
+            let i = self.at.get(k)?.iter().copied().rfind(|i| live(i))?;
+            Some((i, &self.changes[i]))
+        };
+        // `k`、その上、その配下のどれかを変えた変更
+        let near = |k: &str| -> Vec<usize> {
+            let above = ancestors(k);
+            let above = above.iter().filter_map(|a| self.at.get(a));
+            above
+                .chain(self.under.get(k))
+                .flatten()
+                .copied()
+                .filter(|i| live(i))
+                .collect()
+        };
+        let (gone_at, VaultChange::Removed { .. }) = last(ka)? else {
+            return None;
+        };
+        if near(ka).into_iter().any(|i| i > gone_at) {
             return None;
         }
-        let added_at = if added {
-            // 前からある新名への上書きなら、この回の `created` は無い
-            Some(
-                list()
-                    .rposition(|(c, (k, _))| k == kb && matches!(c, VaultChange::Created { .. }))?,
-            )
-        } else {
-            None
-        };
         let mut drop = HashSet::from([gone_at]);
-        let start = added_at.map_or(gone_at, |at| at.min(gone_at));
-        for (i, (change, (first, second))) in list().enumerate().skip(start) {
-            if self.dropped.contains(&i) {
-                continue;
-            }
-            let near = |k: &str| {
-                [Some(first), second.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|p| within(p, k) || within(k, p))
-            };
-            if i > gone_at && near(ka) {
-                return None;
-            }
-            if added_at.is_some_and(|at| i >= at) && near(kb) {
+        if added {
+            // 新名を加えた変更。前からある新名への上書きなら、この回の `created` は無い
+            let added_at =
+                self.at.get(kb)?.iter().copied().rfind(|i| {
+                    live(i) && matches!(self.changes[*i], VaultChange::Created { .. })
+                })?;
+            for i in near(kb).into_iter().filter(|i| *i >= added_at) {
                 // 新名と配下の追加・書き換えは、組にした後の照合がもう一度見つける
-                match change {
-                    VaultChange::Created { .. } | VaultChange::Modified { .. }
-                        if within(first, kb) =>
+                match &self.changes[i] {
+                    VaultChange::Created { path, .. } | VaultChange::Modified { path, .. }
+                        if within(&path.key(), kb) =>
                     {
                         drop.insert(i);
                     }
@@ -1476,11 +1486,14 @@ impl Worker {
     /// まだ記録が無ければ消す
     ///
     /// `vanished` は、この照合の中で一度は見つかったのに、内容を読むときに無かったか。そのときは、書き換えの記録が
-    /// 無くても待つ（名前を変えたフォルダの配下の照合など）
+    /// 無くても待つ（名前を変えたフォルダの配下の照合など）。上のフォルダの記録は、見つかるより前のものなので数えない
     fn awaits_left_record(&mut self, k: &str, vanished: bool) -> bool {
-        let edited = self.recorded.get(k) == Some(&false);
-        let waits =
-            (edited || vanished) && !self.left_recorded(k) && !self.waited_before.contains(k);
+        let missing = if vanished {
+            self.recorded.get(k) != Some(&true)
+        } else {
+            self.recorded.get(k) == Some(&false) && !self.left_recorded(k)
+        };
+        let waits = missing && !self.waited_before.contains(k);
         if waits {
             self.waited.insert(k.to_string());
         }
@@ -2223,11 +2236,13 @@ impl Worker {
             child.strip_prefix(k.as_str()).is_some_and(|rest| {
                 rest.starts_with('/')
                     && !present.contains(child)
-                    && !self.left_recorded(child)
+                    && !self.left_recorded_under(&k, rest)
                     && !self.left_recorded_under(from, rest)
             })
         });
         if awaited {
+            // 綴りだけの変更では、旧名の控えがこのフォルダを指す。残すと、この回の終わりに配下を比べてしまう
+            self.left.remove(&k);
             out.deferred.push(Op::Replaced(rel.to_string()));
         } else {
             // 走査し直すと、その間に起きた変化を記録の無いまま照合する。確かめた走査の結果を使う
@@ -2235,8 +2250,8 @@ impl Worker {
         }
     }
 
-    /// 名前を変える前のパス（旧名のキー `from` と、その下の `rest`）で、子の削除か旧名の記録が届いたか。
-    /// `from` そのものの記録は、フォルダの名前変更なので数えない
+    /// 名前を変えたフォルダ `from`（旧名か新名のキー）の下の `rest` に、削除か旧名の記録が届いたか。
+    /// `from` そのものの記録は、フォルダの名前変更なので数えない（綴りだけの変更では、旧名と新名のキーが同じ）
     fn left_recorded_under(&self, from: &str, rest: &str) -> bool {
         let child = format!("{from}{rest}");
         let mut paths = ancestors(&child);

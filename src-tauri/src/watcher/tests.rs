@@ -6350,6 +6350,40 @@ fn renamed_folder_waits_once_for_the_records_of_its_children() {
     }
 }
 
+/// フォルダの綴りだけを変えたときも、フォルダ自身の旧名の記録を、子の記録とは数えない
+#[test]
+fn case_only_renamed_folder_waits_for_the_records_of_its_children() {
+    for vanishes in [false, true] {
+        let sb = Sandbox::new();
+        sb.write("Dir/a.md", "a");
+        let mut d = Driven::installed(&sb);
+        let entries = snapshot_entries(&d);
+        fs::rename(sb.path("Dir"), sb.path("dir")).unwrap();
+        let (from, to) = (sb.path("dir/a.md"), sb.path("dir/b.md"));
+        if vanishes {
+            d.gap_once(Gap::Fingerprint, "dir/a.md", move || {
+                fs::rename(from, to).unwrap();
+            });
+        } else {
+            fs::rename(from, to).unwrap();
+        }
+        d.send(renamed_pair("Dir", "dir"), 0);
+        d.tick(200);
+        d.send(renamed_pair("dir/a.md", "dir/b.md"), 210);
+        d.tick(400);
+        let ext = ChangeOrigin::External;
+        assert_eq!(
+            d.recorder.changes(),
+            [
+                renamed("Dir", "dir", EntryKind::Folder, ext),
+                renamed("dir/a.md", "dir/b.md", EntryKind::Note, ext),
+            ],
+            "{vanishes}"
+        );
+        assert_replay_is_actual(&entries, &d);
+    }
+}
+
 /// 前の処理が旧名を消した後で、組が書き換え中になって後回しになっても、`removed` を送らず、次の回に `renamed` を送る
 #[test]
 fn split_pair_is_restored_when_it_is_deferred() {

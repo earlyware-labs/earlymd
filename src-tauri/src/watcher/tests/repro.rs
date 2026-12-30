@@ -556,16 +556,18 @@ fn repro_swap_folder_with_another_of_the_same_name() {
     );
 }
 
-/// 名前変更が `removed` と `created` に分かれたかで決める試行の終わり方
+/// 名前変更が `removed` と `created` に分かれたか、一覧がディスクと違うかで決める試行の終わり方
 fn finish_by_rename(rig: &Rig, from: &str, to: &str) -> Outcome {
     rig.idle();
-    let hit = !rig.has_renamed(from, to);
-    let list = if rig.list_matches() {
+    let split = !rig.has_renamed(from, to);
+    let matches = rig.list_matches();
+    let hit = split || !matches;
+    let list = if matches {
         "一覧はディスクと同じ"
     } else {
-        "一覧もディスクと違う"
+        "一覧がディスクと違う"
     };
-    let note = if hit {
+    let note = if split {
         format!("renamed {from} -> {to} が届かない。{list}")
     } else {
         format!("renamed {from} -> {to} が届いた。{list}")
@@ -966,7 +968,7 @@ fn repro_app_save_of_the_old_name_at_the_batch_time() {
 #[ignore = "WX6：本物の監視で再現を試す"]
 fn repro_app_save_of_the_old_name_after_an_edit_and_a_rename() {
     run_trials(
-        "レビューの候補 1：書き換えと名前変更の照合の時刻に、アプリが旧名のノートを保存しようとする",
+        "書き換えと名前変更の照合の時刻に、アプリが旧名のノートを保存しようとする",
         sweep(190_000, 215_000),
         threads(),
         |trial| {
@@ -990,7 +992,7 @@ fn repro_app_save_of_the_old_name_after_an_edit_and_a_rename() {
 #[ignore = "WX6：本物の監視で再現を試す"]
 fn repro_case_only_folder_rename_then_child_at_the_batch_boundary() {
     run_trials(
-        "レビューの候補 2：フォルダの綴りだけを変え、その照合の時刻の前後に中のノートの名前を変える",
+        "フォルダの綴りだけを変え、その照合の時刻の前後に中のノートの名前を変える",
         sweep(190_000, 215_000),
         threads(),
         |trial| {
