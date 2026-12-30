@@ -1369,3 +1369,66 @@ fn repro_external_edit_of_a_child_then_app_rename_of_the_folder() {
         },
     );
 }
+
+/// フォルダの名前を変えてすぐに戻し、その直後に中のノートの名前を変える（WX4 で追加。フォルダの配下を比べる
+/// 直しが、後ろの名前変更の組を崩さないかを確かめる）
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_folder_renamed_back_then_child_renamed() {
+    run_trials(
+        "フォルダの名前を変えて戻した後に、中のノートの名前を変える（外部の操作だけ）",
+        spread(&[0, 50, 150, 200, 300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "a");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D -> T -> D");
+            fs::rename(rig.sb.path("D"), rig.sb.path("T")).unwrap();
+            fs::rename(rig.sb.path("T"), rig.sb.path("D")).unwrap();
+            sleep_us(trial.delay_us);
+            rig.mark("外部：D/a.md -> D/b.md");
+            fs::rename(rig.sb.path("D/a.md"), rig.sb.path("D/b.md")).unwrap();
+            finish_by_rename(&rig, "D/a.md", "D/b.md")
+        },
+    );
+}
+
+/// フォルダの名前を変えて戻した後、そのフォルダを 300 ミリ秒の間だけ共有なしで開いて中身を読めなくし、放した
+/// 直後に中のノートの名前を変える（WX4 で追加）
+#[test]
+#[ignore = "WX4：本物の監視で再現を試す"]
+fn repro_folder_renamed_back_and_locked_then_child_renamed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    };
+
+    run_trials(
+        "名前を変えて戻したフォルダを読めない間に照合が来て、放した直後に中のノートの名前を変える",
+        spread(&[300]),
+        threads(),
+        |trial| {
+            let sb = Sandbox::new();
+            sb.write("D/a.md", "a");
+            let mut rig = Rig::open(sb);
+            rig.act();
+            rig.mark("外部：D -> T -> D");
+            fs::rename(rig.sb.path("D"), rig.sb.path("T")).unwrap();
+            fs::rename(rig.sb.path("T"), rig.sb.path("D")).unwrap();
+            rig.mark("外部：D を共有なしで開く");
+            let held = fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(rig.sb.path("D"))
+                .unwrap();
+            sleep_us(trial.delay_us);
+            drop(held);
+            rig.mark("外部：D を放し、D/a.md -> D/b.md");
+            fs::rename(rig.sb.path("D/a.md"), rig.sb.path("D/b.md")).unwrap();
+            finish_by_rename(&rig, "D/a.md", "D/b.md")
+        },
+    );
+}
