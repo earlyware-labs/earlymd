@@ -5952,18 +5952,18 @@ fn every_kind_of_unresolved_key_is_retried() {
 #[test]
 fn reserving_unresolved_keys_keeps_the_waiting_retry() {
     let sb = Sandbox::new();
-    sb.write("a.md", "a");
+    sb.write("D/a.md", "a");
     sb.write("b.md", "b");
     let mut d = Driven::installed(&sb);
-    set_unresolved(&mut d, &["a.md", "b.md"]);
-    d.worker
-        .stale
-        .insert("a.md".into(), Op::Path("a.md".into()));
+    let tree = Worker::tree_key("D");
+    set_unresolved(&mut d, &[&tree, "b.md"]);
+    // 作り直すと `Replaced("D")` になるので、上書きすれば分かる
+    d.worker.stale.insert(tree, Op::Tree("D".into()));
     d.worker.stale_at = Some(d.at(700));
     d.worker.deadline = Some(d.at(0));
     d.tick(0);
     assert_eq!(d.worker.stale_at, Some(d.at(700)));
-    assert_eq!(d.worker.stale.len(), 2);
+    assert_eq!(ops_text_of_stale(&d), [r#"Path("b.md")"#, r#"Tree("D")"#]);
     assert_eq!(d.worker.deadline, None);
     d.tick(700);
     assert_eq!(d.recorder.finished(), 1);

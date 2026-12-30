@@ -4,8 +4,8 @@
 //! 1 件の記録が大きいので、64 KiB のバッファでもあふれる。記録、処理の順、時刻は差し替えない。処理役の状態は
 //! [`Observation`] に書き写すだけで、変えない。
 //!
-//! 終わらないとみなすのは、監視を止めるときに、再走査の途中なのに、まとめにもゆっくりの調べ直しにも処理が
-//! 残っていないときである。待ち時間が足りなかっただけの回は含めない。
+//! 操作を終えてから最長 30 秒待ち、監視を止めるときにまだ再走査の途中なら「起きた」とする。まとめにもゆっくりの
+//! 調べ直しにも処理が残っていない「処理が無い」と、処理が残っている「時間切れ」は、分けて書き出す。
 
 use super::*;
 use crate::index::{sync::IndexedSink, IndexSink, Indexes};
@@ -26,6 +26,9 @@ pub(crate) struct Observation {
     stale_at: Option<Instant>,
     /// まとめかゆっくりの調べ直しに、処理が残っているか
     pending: bool,
+    /// 読めなかったのではないのに、期限の後もゆっくりの調べ直しに入っていた回数（処理を入れ直した回数）
+    reserved: usize,
+    retries: HashMap<String, u32>,
     snapshot: Vec<FileEntry>,
 }
 
@@ -62,6 +65,17 @@ impl Observation {
     }
 
     fn look(&mut self, w: &Worker) {
+        if let (Some(rescan), Some(before)) = (&w.rescan, self.stale_at) {
+            if w.stale_at.is_some_and(|at| at != before) {
+                self.reserved += rescan
+                    .unresolved
+                    .iter()
+                    .filter(|k| w.stale.contains_key(*k) && self.retries.contains_key(*k))
+                    .filter(|k| w.retries.get(*k) == self.retries.get(*k))
+                    .count();
+            }
+        }
+        self.retries = w.retries.clone();
         self.rescanning = w.rescan.is_some();
         self.unresolved = w
             .rescan
@@ -143,8 +157,20 @@ impl Opened {
         read(&lock(self.shared.observation.get().unwrap()))
     }
 
-    /// 監視を止めて、試行の結果を作る
+    /// 再走査が終わるか、解く処理が無いまま 1 秒たつまで待つ（最長 30 秒）。監視を止めて、試行の結果を作る
     fn close(&self, extra: &str) -> Outcome {
+        let mut stuck_since: Option<Instant> = None;
+        wait_until(Duration::from_secs(30), || {
+            if self.observe(Observation::stuck) {
+                let since = *stuck_since.get_or_insert_with(Instant::now);
+                since.elapsed() >= Duration::from_secs(1)
+            } else {
+                stuck_since = None;
+                !self.watchers.is_rescanning()
+            }
+        });
+        // 最後の操作の記録を照合し終えてから止める（まとめは 200 ミリ秒）
+        pause(1000);
         self.watchers.switch(None, &[]);
         let starts = self
             .recorder
@@ -155,18 +181,34 @@ impl Opened {
         let disk = actual(&self.vault);
         let listed = Model::replay(&self.initial, &self.recorder) == disk;
         self.observe(|o| Outcome {
-            hit: o.stuck(),
+            hit: o.rescanning,
             note: format!(
-                "あふれ {}、started {starts}、finished {}、未解決の最大 {}、残り {:?}、処理が残っている {}、写しが合う {}、一覧が合う {listed}{extra}",
+                "終わり方：{}、あふれ {}、started {starts}、finished {}、未解決の最大 {}、残り {:?}、処理を入れ直した {} 回、写しが合う {}、一覧が合う {listed}{extra}",
+                match (starts, o.rescanning, o.pending) {
+                    (0, ..) => "再走査が始まらない",
+                    (_, false, _) => "届いた",
+                    (_, true, false) => "処理が無い",
+                    (_, true, true) => "時間切れ",
+                },
                 o.overflow,
                 self.recorder.finished(),
                 o.peak,
                 o.unresolved,
-                o.pending,
+                o.reserved,
                 Model::new(&o.snapshot) == disk,
             ),
             log: o.log.iter().map(|line| format!("    {line}\n")).collect(),
         })
+    }
+}
+
+/// 外部の操作としての移動。監視か索引がその項目を開いている間は断られることがあるので、2 秒までやり直す
+fn move_path(from: impl AsRef<std::path::Path>, to: impl AsRef<std::path::Path>) {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    let limit = Instant::now() + Duration::from_secs(2);
+    while let Err(err) = fs::rename(from, to) {
+        assert!(Instant::now() < limit, "{from:?} を動かせない: {err}");
+        pause(1);
     }
 }
 
@@ -218,12 +260,12 @@ fn overflow_while_retrying(n: u64) -> Outcome {
     let d = hold_folder(&sb.path("D"));
     sb.write(&long, "revised");
     let file = hold_folder(&sb.path(&long));
-    fs::rename(sb.path("a.md"), sb.path("b.md")).unwrap();
+    move_path(sb.path("a.md"), sb.path("b.md"));
     burst(&load);
     let start = Instant::now();
     pause(155 + n % 61);
     sb.write("P.md/x.md", "child");
-    fs::rename(sb.path("P.md"), sb.base.join("gone")).unwrap();
+    move_path(sb.path("P.md"), sb.base.join("gone"));
     sb.write("P.md", "file");
     sb.write("new/child.md", "new");
     let child = hold_folder(&sb.path("new/child.md"));
@@ -243,15 +285,15 @@ fn overflow_while_retrying(n: u64) -> Outcome {
     let due = Duration::from_millis(9900 + n % 36 * 10);
     std::thread::sleep(due.saturating_sub(start.elapsed()));
     burst(&load);
-    fs::rename(sb.path("new"), sb.base.join("away")).unwrap();
+    move_path(sb.path("new"), sb.base.join("away"));
     for _ in 0..12 {
-        fs::rename(sb.path("D"), sb.base.join("out")).unwrap();
+        move_path(sb.path("D"), sb.base.join("out"));
         pause(2);
-        fs::rename(sb.base.join("out"), sb.path("D")).unwrap();
+        move_path(sb.base.join("out"), sb.path("D"));
         pause(2);
     }
     if n.is_multiple_of(2) {
-        fs::rename(sb.base.join("away"), sb.path("new")).unwrap();
+        move_path(sb.base.join("away"), sb.path("new"));
     }
     pause(950);
     s.close("")
@@ -282,9 +324,9 @@ fn repro_rescan_overflow_while_retrying() {
     println!("{}", lock(&notes).join("\n"));
 }
 
-/// 形 B の 1 回。再走査の途中で、ゆっくりの調べ直しに入った子フォルダを、期限の `before` 前に放し、同時に親の
+/// 形 B の 1 回。同じ重なりを、期限ごとに `rounds` 回起こす。再走査の途中で、ゆっくりの調べ直しに入った子フォルダを、期限の `before` 前に放し、同時に親の
 /// 名前を変えて戻す。期限は [`Observation`] で読む。読むだけで、処理役の時刻は変えない
-fn parent_with_slow_child(before: Duration) -> Outcome {
+fn parent_with_slow_child(before: Duration, rounds: usize) -> Outcome {
     let sb = Sandbox::new();
     let load = deep_folder(&sb);
     sb.write("P/sub/old.md", "old");
@@ -307,8 +349,8 @@ fn parent_with_slow_child(before: Duration) -> Outcome {
     }
 
     // P を別のフォルダに入れ替え、その子を読めなくする
-    fs::rename(sb.path("P"), sb.base.join("outside/old-P")).unwrap();
-    fs::rename(sb.base.join("outside/incoming"), sb.path("P")).unwrap();
+    move_path(sb.path("P"), sb.base.join("outside/old-P"));
+    move_path(sb.base.join("outside/incoming"), sb.path("P"));
     let sub = hold_folder(&sb.path("P/sub"));
     let sub_key = Worker::tree_key("P/sub");
     let slow = wait_until(limit, || {
@@ -319,26 +361,30 @@ fn parent_with_slow_child(before: Duration) -> Outcome {
     if !slow {
         return s.close("、前提：P/sub の比較がゆっくりの調べ直しに入らない");
     }
-    // 期限まで余裕のある回を待つ
-    let mut at = None;
-    wait_until(limit, || {
-        at = s
-            .observe(|o| o.stale_at)
-            .filter(|t| t.saturating_duration_since(Instant::now()) > before * 2);
-        at.is_some()
-    });
-    let Some(at) = at else {
-        return s.close("、前提：期限を読めない");
-    };
-    std::thread::sleep((at - before).saturating_duration_since(Instant::now()));
-    drop((sub, held));
-    fs::rename(sb.path("P"), sb.path("T")).unwrap();
-    fs::rename(sb.path("T"), sb.path("P")).unwrap();
-    let late = Instant::now() > at;
-    wait_until(Duration::from_secs(12), || !s.watchers.is_rescanning());
-    pause(500);
+    let mut handles = Some((sub, held));
+    let mut late = false;
+    let mut last = None;
+    for _ in 0..rounds {
+        // 前の回より後の、余裕のある期限を待つ
+        let mut at = None;
+        wait_until(Duration::from_secs(12), || {
+            at = s.observe(|o| o.stale_at).filter(|t| {
+                Some(*t) != last && t.saturating_duration_since(Instant::now()) > before * 2
+            });
+            at.is_some()
+        });
+        let Some(at) = at else {
+            return s.close("、前提：次の期限が無い");
+        };
+        std::thread::sleep((at - before).saturating_duration_since(Instant::now()));
+        drop(handles.take());
+        move_path(sb.path("P"), sb.path("T"));
+        move_path(sb.path("T"), sb.path("P"));
+        late |= Instant::now() > at;
+        last = Some(at);
+    }
     s.close(if late {
-        "、前提は成り立ったが、操作が期限に遅れた"
+        "、前提：操作が期限に遅れた"
     } else {
         "、前提は成り立った"
     })
@@ -355,7 +401,7 @@ fn repro_rescan_parent_compared_with_a_slow_child() {
         env_number("WX1F_THREADS", 16),
         |trial| {
             let before = Duration::from_micros(trial.delay_us);
-            note_all(&notes, trial, parent_with_slow_child(before))
+            note_all(&notes, trial, parent_with_slow_child(before, 1))
         },
     );
     let notes = lock(&notes);
@@ -365,4 +411,26 @@ fn repro_rescan_parent_compared_with_a_slow_child() {
         .count();
     println!("前提が成り立った回: {met}");
     println!("{}", notes.join("\n"));
+}
+
+/// 形 B の重なりが 3 回続けて起きても、続かなくなれば再走査が終わるか（外部の操作だけ）
+#[test]
+#[ignore = "WX5：本物の監視で再現を試す"]
+fn repro_rescan_parent_compared_with_a_slow_child_repeatedly() {
+    let notes = Mutex::default();
+    run_trials(
+        "形 B の重なりを、期限ごとに 3 回続ける（製品の既定の設定）",
+        (0..env_number("WX1F_STORMS", 5) * 4)
+            .map(|i| Trial {
+                label: "期限の前".into(),
+                delay_us: [50, 100][i % 2] * 1000,
+            })
+            .collect(),
+        env_number("WX1F_THREADS", 10),
+        |trial| {
+            let before = Duration::from_micros(trial.delay_us);
+            note_all(&notes, trial, parent_with_slow_child(before, 3))
+        },
+    );
+    println!("{}", lock(&notes).join("\n"));
 }
