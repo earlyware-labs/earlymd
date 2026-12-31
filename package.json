@@ -3,7 +3,7 @@
   "private": true,
   "license": "MIT",
   "version": "1.0.0",
-  "releaseCandidate": "rc19",
+  "releaseCandidate": "rc20",
   "type": "module",
   "scripts": {
     "dev": "vite",
