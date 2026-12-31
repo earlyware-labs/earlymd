@@ -3,6 +3,7 @@
 // jsdom で動かす：ストアの値が本物の反応する状態（Proxy）になり、IPC に Proxy を渡す誤りを見つけられるため。
 // Rust 側の save_note は A2 が作っているので、IPC のモック（MockBackend）で確かめる。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
 import { StubEditorController } from "../stub";
 import { DocumentsStore, displayStatus, hasUnsavedChanges } from "../../stores/documents.svelte";
 import { TabsStore, type DocId } from "../../stores/tabs.svelte";
@@ -21,6 +22,8 @@ import { fingerprintAfterMove } from "../../ipc/fingerprint";
 import { SaveManager } from "./manager";
 import { BANNER_ACTIONS, bannerActionForExternal } from "./bannerActions";
 import { SaveNoticeStore } from "./notices.svelte";
+import { saveDialogs } from "./dialogs.svelte";
+import SaveDialogs from "./SaveDialogs.svelte";
 import type {
   ConflictChoice,
   ConflictRequest,
@@ -58,14 +61,21 @@ class FakeUi implements SaveUi {
   holdMissing = false;
   readonly heldMissing: { docId: DocId; resolve: (c: MissingChoice) => void }[] = [];
   withdrawn = 0;
+  /** true の間、消失の選択を本物のダイアログ（saveDialogs）で尋ねる（WX9） */
+  realDialogs = false;
   askMissing(r: MissingRequest): Promise<MissingChoice> {
     this.missings.push(r);
+    if (this.realDialogs) return saveDialogs.askMissing(r);
     if (this.holdMissing) {
       return new Promise((resolve) => this.heldMissing.push({ docId: r.docId, resolve }));
     }
     return Promise.resolve(this.missingAnswers.shift() ?? "later");
   }
+  updateMissing(docId: DocId, movedTo: VaultPath | null): void {
+    if (this.realDialogs) saveDialogs.updateMissing(docId, movedTo);
+  }
   withdrawMissing(docId: DocId): void {
+    if (this.realDialogs) saveDialogs.withdrawMissing(docId);
     for (const h of this.heldMissing.filter((x) => x.docId === docId)) {
       this.withdrawn += 1;
       h.resolve("later");
@@ -2993,29 +3003,181 @@ describe("名前が変わったノートのタブに、続けて外部の変更�
   });
 });
 
-describe("消失の選択の表示中に、移動先の名前がもう一度変わった", () => {
-  // 本物の監視の列：[renamed D/a.md → D/f.md]、[renamed D/f.md → D/g.md]。表示中の選択の文は変えない（設計書 8.4 の制限）
-  it("帯は新しい名前になる。表示中の選択は前の名前のままで、答えた後に尋ね直すと新しい名前になる", async () => {
+/** 消失の選択を本物の部品（SaveDialogs.svelte）で表示し、その間に、本物の監視の列を保存管理に渡す（WX9）。 */
+describe("消失の選択の表示中に、移動先が変わった", () => {
+  let component: ReturnType<typeof mount> | null = null;
+  let root: HTMLElement;
+
+  beforeEach(async () => {
+    // jsdom には <dialog> の showModal・close が無いので補う
+    const proto = HTMLDialogElement.prototype as unknown as Record<string, unknown>;
+    proto.showModal ??= function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    };
+    proto.close ??= function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    };
+    root = document.createElement("div");
+    document.body.append(root);
+    component = mount(SaveDialogs, { target: root });
+    flushSync();
+    f.ui.realDialogs = true;
     await f.mock.invoke("create_folder", { path: "D" });
     await f.mock.invoke("save_note", { path: "D/a.md", text: "元\n", bom: false, expected: null });
-    const a = await f.open("D/a.md");
-    f.ui.holdMissing = true;
-    f.type(a, 0, "自分");
-    f.mock.externalRename("D/a.md", "D/f.md");
-    await tick(2000);
-    await tick();
-    expect(f.ui.missings.map((m) => m.movedTo)).toEqual(["D/f.md"]);
-    f.mock.externalRename("D/f.md", "D/g.md");
+  });
+
+  afterEach(async () => {
+    while (saveDialogs.current !== null) saveDialogs.answer(null);
+    if (component) await unmount(component);
+    component = null;
+    root.remove();
+  });
+
+  const openDialog = (): HTMLDialogElement | null => root.querySelector<HTMLDialogElement>("dialog[open]");
+  const sentence = (): string => (openDialog()?.querySelector("p")?.textContent ?? "").replace(/\s+/g, " ").trim();
+  const movedText = (to: VaultPath): string =>
+    `「D/a.md」は外部で「${to}」へ名前変更・移動されたため、保存していません。 エディタの内容をどうしますか？`;
+  const GONE_TEXT = "「D/a.md」は外部で削除・移動されたため、保存していません。 エディタの内容をどうしますか？";
+
+  function button(label: string): HTMLButtonElement {
+    return must([...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === label));
+  }
+
+  /** 1 回の vault-changed を渡し、処理と描画を終える（ディスクは変えない） */
+  async function send(...changes: VaultChange[]): Promise<void> {
+    f.manager.handleVaultChanged({ session: must(f.mock.session), changes });
     await tick();
     await f.manager.settleExternal();
-    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "D/g.md" });
-    expect(f.ui.heldMissing).toHaveLength(1);
-    expect(f.ui.missings.map((m) => m.movedTo)).toEqual(["D/f.md"]);
-    must(f.ui.heldMissing.shift()).resolve("later");
+    flushSync();
+  }
+
+  /** ディスクで D/a.md を無くし、1 つ目の通知を渡す。dirty なら、自動保存が消失で終わって選択が出る */
+  async function openAndRename(first: VaultChange, dirty = true): Promise<DocId> {
+    const a = await f.open("D/a.md");
+    if (dirty) f.type(a, 0, "自分");
+    f.mute = true;
+    f.mock.externalRemove("D/a.md");
+    f.mute = false;
+    await send(first);
+    await tick(2000);
     await tick();
-    f.ui.holdMissing = false;
-    await f.manager.saveFront();
-    expect(f.ui.missings.map((m) => m.movedTo)).toEqual(["D/f.md", "D/g.md"]);
+    flushSync();
+    return a;
+  }
+
+  // 本物の監視の列（repro_events_of_rename_while_the_missing_dialog_is_shown。200 回のうち 200 回）
+  const first = noteRenamed("D/a.md", "D/f.md");
+  const second = noteRenamed("D/f.md", "D/g.md");
+
+  it("未保存の変更があるタブ：表示中の文が新しい名前になる。選択は閉じず、焦点とボタンも変わらない", async () => {
+    const a = await openAndRename(first);
+    expect(sentence()).toBe(movedText("D/f.md"));
+    const dialog = must(openDialog());
+    const showModal = vi.spyOn(dialog, "showModal");
+    const close = vi.spyOn(dialog, "close");
+    const buttons = [...dialog.querySelectorAll("button")];
+    const target = button("別の場所に保存…");
+    target.focus();
+    const moved = vi.fn();
+    for (const type of ["focusin", "focusout"]) document.addEventListener(type, moved);
+
+    await send(second);
+
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "D/g.md" });
+    expect(sentence()).toBe(movedText("D/g.md"));
+    expect(openDialog()).toBe(dialog);
+    expect(showModal).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    const after = [...dialog.querySelectorAll("button")];
+    expect(after.length === buttons.length && after.every((b, i) => b === buttons[i])).toBe(true);
+    expect(document.activeElement).toBe(target);
+    expect(moved).not.toHaveBeenCalled();
+    for (const type of ["focusin", "focusout"]) document.removeEventListener(type, moved);
+    // 尋ね直していない（同じ問いのまま）
+    expect(f.ui.missings).toHaveLength(1);
+    expect(f.text(a)).toBe("自分元\n");
+  });
+
+  it("保存済みのタブ：帯が新しい名前になり、選択は出ない", async () => {
+    const a = await openAndRename(first, false);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "D/f.md" });
+    await send(second);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "D/g.md" });
+    expect(openDialog()).toBeNull();
+    expect(f.ui.missings).toHaveLength(0);
+  });
+
+  it("別のタブの選択を表示している間に、保存済みのタブの移動先が変わっても、表示中の文は変わらない", async () => {
+    await f.mock.invoke("save_note", { path: "D/b.md", text: "別\n", bom: false, expected: null });
+    const b = await f.open("D/b.md");
+    await openAndRename(first);
+    await send(noteRenamed("D/b.md", "D/x.md"));
+    await send(noteRenamed("D/x.md", "D/y.md"));
+    expect(f.notices.get(b)).toEqual({ kind: "renamed", to: "D/y.md" });
+    expect(sentence()).toBe(movedText("D/f.md"));
+  });
+
+  it("移動先の上のフォルダの名前が変わったら、文も新しいパスになる", async () => {
+    await openAndRename(first);
+    await send(folderRenamed("D", "E"));
+    expect(sentence()).toBe(movedText("E/f.md"));
+  });
+
+  it("移動先が消えたら、移動先の無い文になる。同じ名前で作り直されたら、また移動先を示す", async () => {
+    const a = await openAndRename(first);
+    await send(externalRemoved("D/f.md"));
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+    expect(sentence()).toBe(GONE_TEXT);
+    await send(externalCreated("D/f.md"));
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "D/f.md" });
+    expect(sentence()).toBe(movedText("D/f.md"));
+    expect(f.ui.missings).toHaveLength(1);
+  });
+
+  it("移動先が分からないまま尋ねた後に、移動先が分かったら、文に出す", async () => {
+    const a = await f.open("D/a.md");
+    f.mute = true;
+    f.mock.externalRemove("D/a.md");
+    f.mute = false;
+    f.type(a, 0, "自分");
+    await tick(2000);
+    await tick();
+    flushSync();
+    expect(sentence()).toBe(GONE_TEXT);
+    await send(first);
+    expect(sentence()).toBe(movedText("D/f.md"));
+  });
+
+  it("アプリの操作で移動先が無くなったときは、帯と同じく文も変えない", async () => {
+    const a = await openAndRename(first);
+    await send({ type: "removed", path: "D/f.md", kind: "note", origin: "app" });
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "D/f.md" });
+    expect(sentence()).toBe(movedText("D/f.md"));
+  });
+
+  it.each([
+    { label: "後で決める", check: (a: DocId) => expect(f.doc(a).phase).toBe("missing") },
+    { label: "破棄してタブを閉じる", check: (a: DocId) => expect(f.closed).toEqual([a]) },
+    { label: "元の場所に作り直す", check: () => expect(f.mock.fileText("D/a.md")).toBe("自分元\n") },
+    { label: "別の場所に保存…", check: () => expect(f.ui.paths.map((p) => p.initial)).toEqual(["D/a.md"]) },
+  ])("文が差し替わった後も「$label」の動きは変わらない", async ({ label, check }) => {
+    const a = await openAndRename(first);
+    await send(second);
+    button(label).click();
+    await tick();
+    flushSync();
+    expect(openDialog()).toBeNull();
+    check(a);
+    expect(f.ui.missings).toHaveLength(1);
+  });
+
+  it("ノートが元のパスに戻ったら、これまでどおり選択を取り下げる", async () => {
+    const a = await openAndRename(first);
+    f.mute = true;
+    await f.mock.invoke("save_note", { path: "D/a.md", text: "元\n", bom: false, expected: null });
+    f.mute = false;
+    await send(noteRenamed("D/f.md", "D/a.md"));
+    expect(openDialog()).toBeNull();
     expect(f.text(a)).toBe("自分元\n");
   });
 });

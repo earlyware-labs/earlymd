@@ -68,6 +68,17 @@ export class SaveDialogStore implements SaveUi {
     this.#queue = keep;
   }
 
+  /**
+   * そのノートの消失の選択の移動先を差し替える（WX9）。ほかの問いは同じ値のまま残す（表示中の入力を消さないため）。
+   */
+  updateMissing(docId: DocId, movedTo: VaultPath | null): void {
+    this.#queue = this.#queue.map((item) => {
+      const { dialog } = item;
+      if (dialog.kind !== "missing" || dialog.request.docId !== docId || dialog.request.movedTo === movedTo) return item;
+      return { ...item, dialog: { kind: "missing", request: { ...dialog.request, movedTo } } };
+    });
+  }
+
   #ask(dialog: SaveDialogRequest, fallback: string | null): Promise<string | null> {
     return new Promise((resolve) => {
       this.#queue = [...this.#queue, { dialog, resolve: (v) => resolve(v ?? fallback) }];

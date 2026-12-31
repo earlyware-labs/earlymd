@@ -67,6 +67,11 @@ export interface SaveUi {
    * 消失の選択の途中で同じパスにファイルが作り直されたときに呼ぶ（O1）。
    */
   withdrawMissing?(docId: DocId): void;
+  /**
+   * そのノートについて尋ねている・尋ねる予定の消失の選択の、移動先だけを差し替える（分からなければ null）。
+   * 選択は閉じず、答えも変えない。帯の移動先が変わったときに呼ぶ（WX9）。
+   */
+  updateMissing?(docId: DocId, movedTo: VaultPath | null): void;
 }
 
 /** 外部変更の帯の種類（設計書 8.4）。 */
