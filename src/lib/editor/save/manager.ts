@@ -20,6 +20,7 @@ import { tabTitle } from "../../stores/tabs.svelte";
 import { beginSaveAs, type RelocateContext } from "../../stores/relocate";
 import { isUnderVaultPath } from "../../stores/paths";
 import type {
+  EntryKind,
   Fingerprint,
   MovedNote,
   NoteContent,
@@ -150,8 +151,11 @@ type BlockedResolution = "resolved" | "unresolved" | "discard";
  *   再出現を読んで確かめた）、アプリで付け替えたとき・別名で保存したときだけ。再出現の通知を受けただけでは外さない
  *   （読み込み直しが後の通知で無効になっても、消失の解消を後の通知の処理に引き継ぐ。フォルダの移動先に目的のノートが
  *   無い場合も外さない）。
- * - movedTo（追っている移動先）：移動先を示す帯に出したパス。移動先の名前がもう一度変わったら、帯と一緒に替える。
- *   移動先の項目が無くなったと分かったら null にする（帯はそのまま。同じ名前で作られた別のノートを追わないように）。
+ * - away（離れた）：タブのノートが、外部の名前変更でタブのパスから離れた。消失中（gone）にだけ意味を持つ。帯を閉じても
+ *   残る。離れた後に元のフォルダの名前が変わっても、タブのノートが移ったのではないので、移動元として扱わない（WX8）。
+ * - movedTo（移動先）：離れたノートの、分かっている最後のパス。移動先の名前がもう一度変わったら、帯と一緒に替える。
+ * - targetLost（移動先が無くなった）：移動先の項目が無くなったと分かった。その後に同じ名前で作られた項目は別のノートかも
+ *   しれないので、その名前変更に帯を合わせない。
  * - queue：外部変更の処理をタブごとに受けた順に 1 つずつ行う（削除の処理が保存の終わりを待つ間に、作成の処理が
  *   先に走らないように）。
  * - pending：受けたがまだ処理を終えていない通知（O3）。アプリでの移動（E8）でタブを付け替えたら、
@@ -161,7 +165,9 @@ interface ExternalState {
   generation: number;
   retarget: number;
   gone: boolean;
+  away: boolean;
   movedTo: VaultPath | null;
+  targetLost: boolean;
   queue: Promise<void>;
   pending: Set<ExternalNotice>;
 }
@@ -430,6 +436,7 @@ export class SaveManager {
         // 保存できた＝そのパスにファイルがある（作り直し・上書きを含む）。保存の間に外部変更の通知が届いていれば、
         // そちらの方が新しいので、その処理に任せる
         const ext = this.#externalState(docId);
+        ext.away = false; // 作り直したファイルは、この後のフォルダの名前変更で一緒に移る
         if (ext.generation === externalGeneration) ext.gone = false;
         entry.conflictDisk = null;
         if (entry.failNotified) {
@@ -467,7 +474,9 @@ export class SaveManager {
         if (outcome.status === "missing") {
           // 保存が確かめた消失を、パスの消失の状態にも入れる（先に removed が届いていなくても、後から届く
           // created・modified・renamed の移動先を「再び現れた」として扱うため。O3）
-          this.#externalState(docId).gone = true;
+          const ext = this.#externalState(docId);
+          if (!ext.gone) ext.away = false; // どこへ移ったかは、まだ分からない
+          ext.gone = true;
           if (this.#d.notices.get(docId) === null) this.#d.notices.set(docId, "removed");
         }
         // 選択は保存の実行とは別に尋ねる（答えを待つ間も、この保存の要求の処理を止めないため）。
@@ -897,9 +906,9 @@ export class SaveManager {
     const session = payload.session;
     if (session !== this.#d.vaultSession()) return;
     for (const change of payload.changes) {
-      // 帯の移動先の項目が無くなった（アプリで名前を変えたときも、帯は替えずに追うのをやめる）
-      if (change.type === "removed") this.#forgetMovedTarget(session, change.path);
-      else if (change.type === "renamed" && change.origin !== "external") this.#forgetMovedTarget(session, change.from);
+      // 帯の移動先の項目が無くなった（アプリの操作で無くなったときは、帯を替えずに追うのをやめる）
+      if (change.type === "removed") this.#loseMovedTarget(session, change.path, change.origin === "external");
+      else if (change.type === "renamed" && change.origin !== "external") this.#loseMovedTarget(session, change.from, false);
       if (change.origin !== "external") continue;
       switch (change.type) {
         case "modified": {
@@ -918,12 +927,19 @@ export class SaveManager {
           break;
         case "renamed": {
           const from = this.#d.tabs.findUnder(change.from);
+          // もう離れたノートのタブは、ここで移動先だけを追う（#onExternalGone は何もしない）
+          this.#followMovedNotices(session, change.from, change.to);
           for (const tab of from) {
             const docId = tab.docId;
             const to = change.to + tab.path.slice(change.from.length);
-            this.#queueExternal(docId, session, tab.path, (n) => this.#onExternalGone(docId, n, "renamed", to));
+            // 退避つきの保存（元のファイルを退けて、同じ名前で新しい内容を置く）の途中で通知が分かれると、退けた名前変更だけが
+            // 先に届き、置いたノートはフォルダの名前変更と同じ通知の created で届く。タブのノートは置いた方である（WX8）
+            const replaced = payload.changes.some(
+              (c) => c.type === "created" && c.origin === "external" && c.kind === "note" && sameVaultPath(c.path, to),
+            );
+            this.#queueExternal(docId, session, tab.path, (n) => this.#onExternalGone(docId, n, "renamed", to, replaced));
           }
-          this.#followMovedNotices(session, change.from, change.to, from);
+          this.#restoreMovedTarget(session, change.to, change.kind);
           // 移動先（配下を含む）にファイルが現れた（消失中のタブなら「再び現れた」。O3）。
           // 大文字・小文字だけの名前変更で移動元と重なるタブは、移動元としてだけ扱う（これまでどおり）
           for (const tab of this.#d.tabs.findUnder(change.to)) {
@@ -936,6 +952,7 @@ export class SaveManager {
         case "created": {
           // 外部で無くなったノートと同じパスに、ファイルが作り直された（別の PC での保存が OneDrive の同期で
           // 「消えて、作られた」として届いた場合など。O1）。帯を閉じた後でも扱う（帯ではなく gone・段階で判断する）
+          this.#restoreMovedTarget(session, change.path, change.kind);
           const tab = this.#d.tabs.findByPath(change.path);
           if (tab && this.#d.documents.get(tab.docId)) {
             const docId = tab.docId;
@@ -951,7 +968,16 @@ export class SaveManager {
   #externalState(docId: DocId): ExternalState {
     let s = this.#external.get(docId);
     if (!s) {
-      s = { generation: 0, retarget: 0, gone: false, movedTo: null, queue: Promise.resolve(), pending: new Set() };
+      s = {
+        generation: 0,
+        retarget: 0,
+        gone: false,
+        away: false,
+        movedTo: null,
+        targetLost: false,
+        queue: Promise.resolve(),
+        pending: new Set(),
+      };
       this.#external.set(docId, s);
     }
     return s;
@@ -986,36 +1012,80 @@ export class SaveManager {
 
   /**
    * 移動先を示す帯が出ているタブの移動先（配下を含む）の名前が、もう一度変わったら、帯の移動先を新しい名前にする。
-   * タブのパスは元の名前のままなので、2 つ目の renamed の旧名からはタブを見つけられないからである。
-   * - 帯は前の通知の処理が出すので、タブの処理の列に入れて、その後で見る。タブのパスのファイルについての通知では
-   *   ないので、通知の世代は進めない（進めると、進行中の読み込み直しの応答を捨ててしまう）。
-   * - 帯が閉じられているか、ファイルが再び現れているか、移動先の項目が無くなっていれば何もしない（#forgetMovedTarget）。
+   * タブのパスは元の名前のままなので、2 つ目の renamed の旧名からはタブを見つけられないか（移動先が変わった）、
+   * 見つかっても移動先が違う（ノートの名前の後に、元のフォルダの名前が変わった。WX8）からである。
+   * - 帯が閉じられているか、ファイルが再び現れているか、移動先の項目が無くなっていれば何もしない。
    *   移動先がタブのパスに戻るときは、再出現の処理に任せる。
-   * - except は、同じ通知で移動元として扱ったタブ。
    */
-  #followMovedNotices(session: number, from: VaultPath, to: VaultPath, except: readonly { readonly docId: DocId }[]): void {
-    for (const [docId, s] of this.#external) {
-      if (except.some((t) => t.docId === docId)) continue;
-      s.queue = s.queue.then(() => {
-        const doc = this.#d.documents.get(docId);
-        if (!doc || !s.gone || this.#d.vaultSession() !== session) return;
-        if (this.#d.notices.get(docId)?.kind !== "renamed") return;
-        if (s.movedTo === null || !isUnderVaultPath(s.movedTo, from)) return;
-        const next = to + s.movedTo.slice(from.length);
-        if (!sameVaultPath(next, doc.path)) this.#markExternal(docId, "renamed", next);
-      });
+  #followMovedNotices(session: number, from: VaultPath, to: VaultPath): void {
+    this.#queueMovedNotices(session, (docId, s, movedTo) => {
+      if (s.targetLost || !isUnderVaultPath(movedTo, from)) return;
+      if (this.#d.notices.get(docId)?.kind !== "renamed") return;
+      const next = to + movedTo.slice(from.length);
+      if (!sameVaultPath(next, this.#d.documents.get(docId)?.path ?? "")) this.#markExternal(docId, "renamed", next);
+    });
+  }
+
+  /**
+   * path かその配下が帯の移動先なら、移動先を追うのをやめる。その後に同じ名前で作られた項目は別のノートかもしれない
+   * ので、その名前変更に帯を合わせない。外部で無くなったのなら、出ている帯を「削除された」にする（WX8）。
+   */
+  #loseMovedTarget(session: number, path: VaultPath, external: boolean): void {
+    this.#queueMovedNotices(session, (docId, s, movedTo) => {
+      if (!isUnderVaultPath(movedTo, path)) return;
+      s.targetLost = true;
+      if (external && this.#d.notices.get(docId)?.kind === "renamed") this.#d.notices.set(docId, "removed");
+    });
+  }
+
+  /**
+   * 外部で無くなった移動先と同じパスに、外部で項目が現れた（同期の道具や外部のエディタが、消してから作り直した場合など）。
+   * 「削除された」にした帯を、移動先を示す帯に戻す。別のノートかもしれないので、その後の名前変更は追わない（WX8）。
+   * - 現れたのがノートなら、同じパスのときだけ戻す（同じ名前のフォルダでは戻さない）。
+   * - 移動先の上にフォルダが現れたら（名前変更では、中のノートの通知は届かない）、移動先を読んで確かめてから戻す。
+   */
+  #restoreMovedTarget(session: number, path: VaultPath, kind: EntryKind): void {
+    this.#queueMovedNotices(session, async (docId, s, movedTo) => {
+      const lost = (): boolean => s.targetLost && this.#d.notices.get(docId)?.kind === "removed";
+      if (!lost()) return;
+      if (kind === "note") {
+        if (!sameVaultPath(movedTo, path)) return;
+      } else {
+        if (kind !== "folder" || sameVaultPath(movedTo, path) || !isUnderVaultPath(movedTo, path)) return;
+        const retarget = s.retarget;
+        if (!(await this.#noteExists(movedTo))) return;
+        // 読む間に、保存・別名で保存・アプリでの移動・帯を閉じる操作が済んでいれば、何もしない
+        if (this.#d.vaultSession() !== session || !this.#d.documents.get(docId)) return;
+        if (!s.gone || !s.away || s.movedTo !== movedTo || s.retarget !== retarget || !lost()) return;
+      }
+      this.#d.notices.set(docId, "renamed", movedTo);
+    });
+  }
+
+  /** そのパスにノートがあるか。読めなくても、無いと分かったのでなければ「ある」とする。 */
+  async #noteExists(path: VaultPath): Promise<boolean> {
+    try {
+      await this.#d.readNote(path);
+      return true;
+    } catch (e) {
+      const kind = errorKind(e);
+      return kind !== "notFound" && kind !== "wrongKind";
     }
   }
 
   /**
-   * path かその配下が帯の移動先なら、移動先を追うのをやめる。帯の表示は変えない。
-   * その後に同じ名前で作られた項目は別のノートかもしれないので、その名前変更に帯を合わせない。
+   * ノートがタブのパスから離れたタブ（away）の、帯の移動先についての処理をする。
+   * 帯は前の通知の処理が出すので、タブの処理の列に入れて、その後で見る。タブのパスのファイルについての通知ではないので、
+   * 通知の世代は進めない（進めると、進行中の読み込み直しの応答を捨ててしまう）。
    */
-  #forgetMovedTarget(session: number, path: VaultPath): void {
-    for (const s of this.#external.values()) {
-      s.queue = s.queue.then(() => {
-        if (this.#d.vaultSession() !== session) return;
-        if (s.movedTo !== null && isUnderVaultPath(s.movedTo, path)) s.movedTo = null;
+  #queueMovedNotices(
+    session: number,
+    task: (docId: DocId, s: ExternalState, movedTo: VaultPath) => void | Promise<void>,
+  ): void {
+    for (const [docId, s] of this.#external) {
+      s.queue = s.queue.then(async () => {
+        if (!this.#d.documents.get(docId) || this.#d.vaultSession() !== session) return;
+        if (s.gone && s.away && s.movedTo !== null) await task(docId, s, s.movedTo);
       });
     }
   }
@@ -1211,6 +1281,7 @@ export class SaveManager {
       if (read.kind === "stale") return;
       if (read.kind === "absent") return; // 無い：消失中ならそのまま。消失中でなければ removed が続く
       if (read.kind === "unreadable") {
+        this.#externalState(docId).away = false; // 読めないが、タブのパスにファイルがある
         this.#notifyUnreadable(docId, notice.path, read.error);
         return;
       }
@@ -1275,16 +1346,23 @@ export class SaveManager {
     notice: ExternalNotice,
     kind: "removed" | "renamed",
     to: VaultPath | null,
+    replaced = false,
   ): Promise<void> {
     await this.#d.documents.waitUntilNotSaving(docId);
     if (!this.#noticeApplies(docId, notice)) return;
-    this.#externalState(docId).gone = true;
+    const s = this.#externalState(docId);
+    // もう離れたノートは、元のフォルダの名前変更では移らない（帯の移動先は #followMovedNotices が替える。WX8）
+    if (kind === "renamed" && s.gone && s.away && !replaced) return;
+    s.gone = true;
     this.#markExternal(docId, kind, to);
   }
 
   #markExternal(docId: DocId, kind: "modified" | "removed" | "renamed", to: VaultPath | null = null): void {
     if (!this.#d.documents.get(docId)) return;
-    this.#externalState(docId).movedTo = to;
+    const s = this.#externalState(docId);
+    s.away = kind === "renamed";
+    s.movedTo = to;
+    s.targetLost = false;
     this.#d.notices.set(docId, kind, to);
     this.#d.documents.setExternalChange(docId, true);
   }
