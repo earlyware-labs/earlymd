@@ -2634,6 +2634,11 @@ const folderThenFolderRemoval = (mock: MockBackend): void => {
   mock.externalRemove("E");
 };
 
+const removalThenFolder = (mock: MockBackend): void => {
+  mock.externalRemove("D/a.md");
+  mock.externalRename("D", "E");
+};
+
 /** ノートの名前が先に変わり、その後でフォルダの名前が変わった。 */
 const CHILD_THEN_FOLDER: readonly RealSequence[] = [
   {
@@ -2683,7 +2688,22 @@ const TARGET_REMOVED: readonly RealSequence[] = [
   },
 ];
 
+/** ノートが無くなった後に、フォルダの名前が変わった（WX10）。ノートは `E/a.md` に無い。 */
+const REMOVAL_THEN_FOLDER: readonly RealSequence[] = [
+  {
+    name: "ノートが消えた後にフォルダの名前が変わった（2 回の通知）",
+    disk: removalThenFolder,
+    events: [[externalRemoved("D/a.md")], [folderRenamed("D", "E")]],
+  },
+  {
+    name: "ノートが消えた後にフォルダの名前が変わった（1 回の通知。消えたノートは新しい名前の下で届く）",
+    disk: removalThenFolder,
+    events: [[folderRenamed("D", "E"), externalRemoved("E/a.md")]],
+  },
+];
+
 describe.each([
+  ...REMOVAL_THEN_FOLDER.map((s) => ({ ...s, notice: { kind: "removed", to: null } })),
   ...CHILD_THEN_FOLDER.map((s) => ({ ...s, notice: { kind: "renamed", to: "E/f.md" } })),
   ...TARGET_REMOVED.map((s) => ({ ...s, notice: { kind: "removed", to: null } })),
 ])("本物の監視の列：$name", ({ disk, events, notice }) => {
@@ -3003,6 +3023,148 @@ describe("名前が変わったノートのタブに、続けて外部の変更�
   });
 });
 
+/** ノートが外部で消えたタブに、元のフォルダの名前変更が届いた（WX10）。 */
+describe.each([
+  { name: "保存済みのタブ", dirty: false },
+  { name: "未保存の変更があるタブ", dirty: true },
+])("ノートが消えた後に、元のフォルダの名前が変わった：$name", ({ dirty }) => {
+  const removed = [externalRemoved("D/a.md")];
+  const renamed = [folderRenamed("D", "E")];
+
+  /** ノートを開き、ディスクから消して、その通知を渡す */
+  async function openAndRemove(): Promise<DocId> {
+    await f.mock.invoke("create_folder", { path: "D" });
+    await f.mock.invoke("save_note", { path: "D/a.md", text: "元\n", bom: false, expected: null });
+    const a = await f.open("D/a.md");
+    if (dirty) f.type(a, 0, "自分");
+    onDisk(() => f.mock.externalRemove("D/a.md"));
+    await send(removed);
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+    return a;
+  }
+
+  function onDisk(act: () => void): void {
+    f.mute = true;
+    act();
+    f.mute = false;
+  }
+
+  async function putNote(path: VaultPath): Promise<void> {
+    f.mute = true;
+    await f.mock.invoke("save_note", { path, text: "作り直し\n", bom: false, expected: null });
+    f.mute = false;
+  }
+
+  function post(changes: readonly VaultChange[]): void {
+    f.manager.handleVaultChanged({ session: must(f.mock.session), changes: [...changes] });
+  }
+
+  async function send(changes: readonly VaultChange[]): Promise<void> {
+    post(changes);
+    await tick();
+    await f.manager.settleExternal();
+  }
+
+  it("その後にフォルダの名前がもう一度変わっても、「削除された」のままにする", async () => {
+    const a = await openAndRemove();
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await send(renamed);
+    onDisk(() => f.mock.externalRename("E", "G"));
+    await send([folderRenamed("E", "G")]);
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+    expect(f.doc(a).externalChange).toBe(true);
+  });
+
+  it("帯を閉じた後なら、出し直さない", async () => {
+    const a = await openAndRemove();
+    f.manager.dismissNotice(a);
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await send(renamed);
+    expect(f.notices.get(a)).toBeNull();
+    expect(f.doc(a).externalChange).toBe(false);
+  });
+
+  // 本物の監視の順（repro_removed_note_recreated_and_read_while_the_folder_is_renamed）
+  it("元の名前で作り直され、読む前にフォルダの名前が変わったら、作り直されたノートの移動先を示す", async () => {
+    const a = await openAndRemove();
+    await putNote("D/a.md");
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await send([externalCreated("D/a.md")]);
+    await send(renamed);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+    // その後の名前変更も、これまでどおり追う
+    onDisk(() => f.mock.externalRename("E", "G"));
+    await send([folderRenamed("E", "G")]);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "G/a.md" });
+  });
+
+  it("フォルダの大文字と小文字だけが変わった後に、フォルダの名前が変わっても、「削除された」のままにする", async () => {
+    const a = await openAndRemove();
+    await send([folderRenamed("D", "d")]);
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await send([folderRenamed("d", "E")]);
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+  });
+
+  it("元の名前で作り直され、読む前にフォルダとノートの名前が続けて変わっても、移動先を追う", async () => {
+    const a = await openAndRemove();
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await putNote("E/f.md");
+    await send([externalCreated("D/a.md")]);
+    await send(renamed);
+    await send([noteRenamed("E/a.md", "E/f.md")]);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/f.md" });
+  });
+
+  it("別のフォルダが元の名前になり、読む前にまた名前が変わったら、中にノートがあるときだけ移動先を示す", async () => {
+    const a = await openAndRemove();
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await send([folderRenamed("X", "D")]);
+    await send(renamed);
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+    await putNote("E/a.md");
+    await send([folderRenamed("Y", "E")]);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+  });
+
+  it("移動先を読むのは、1 回の名前変更で 1 回だけである", async () => {
+    await openAndRemove();
+    onDisk(() => f.mock.externalRename("D", "E"));
+    const before = f.reads.length;
+    await send(renamed);
+    expect(f.reads.slice(before)).toEqual(["E/a.md"]);
+  });
+
+  it("フォルダの新しい名前の下で作り直されたら、移動先を示す", async () => {
+    const a = await openAndRemove();
+    onDisk(() => f.mock.externalRename("D", "E"));
+    await send(renamed);
+    await putNote("E/a.md");
+    await send([externalCreated("E/a.md")]);
+    expect(f.notices.get(a)).toEqual({ kind: "renamed", to: "E/a.md" });
+  });
+
+  it("移動先を確かめている間に別名で保存したら、付け替えた後のタブに帯を出さない", async () => {
+    const a = await openAndRemove();
+    await putNote("D/a.md");
+    onDisk(() => f.mock.externalRename("D", "E"));
+    f.holdRead = true;
+    post(renamed);
+    await tick();
+    expect(f.heldReads).toHaveLength(1);
+    f.ui.pathAnswers.push("c.md");
+    await f.manager.saveAs(a);
+    await tick();
+    expect(f.doc(a).path).toBe("c.md");
+    f.holdRead = false;
+    must(f.heldReads.shift()).resolve();
+    await tick();
+    await f.manager.settleExternal();
+    expect(f.notices.get(a)).toBeNull();
+  });
+});
+
 /** 消失の選択を本物の部品（SaveDialogs.svelte）で表示し、その間に、本物の監視の列を保存管理に渡す（WX9）。 */
 describe("消失の選択の表示中に、移動先が変わった", () => {
   let component: ReturnType<typeof mount> | null = null;
@@ -3146,6 +3308,16 @@ describe("消失の選択の表示中に、移動先が変わった", () => {
     expect(sentence()).toBe(GONE_TEXT);
     await send(first);
     expect(sentence()).toBe(movedText("D/f.md"));
+  });
+
+  // 本物の監視の列（repro_events_of_child_removal_then_folder_rename）
+  it("ノートが消えた後に元のフォルダの名前が変わっても、移動先の無い文のままにする", async () => {
+    const a = await openAndRename(externalRemoved("D/a.md"));
+    expect(sentence()).toBe(GONE_TEXT);
+    await send(folderRenamed("D", "E"));
+    expect(f.notices.get(a)).toEqual({ kind: "removed", to: null });
+    expect(sentence()).toBe(GONE_TEXT);
+    expect(f.ui.missings).toHaveLength(1);
   });
 
   it("アプリの操作で移動先が無くなったときは、帯と同じく文も変えない", async () => {

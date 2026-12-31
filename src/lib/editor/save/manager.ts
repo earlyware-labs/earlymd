@@ -156,6 +156,9 @@ type BlockedResolution = "resolved" | "unresolved" | "discard";
  * - movedTo（移動先）：離れたノートの、分かっている最後のパス。移動先の名前がもう一度変わったら、帯と一緒に替える。
  * - targetLost（移動先が無くなった）：移動先の項目が無くなったと分かった。その後に同じ名前で作られた項目は別のノートかも
  *   しれないので、その名前変更に帯を合わせない。
+ * - removed（削除の通知）：タブのパスのノートが無くなったことを、外部の removed で知った。消失中（gone）にだけ意味を持つ。
+ *   元のフォルダの名前が変わっても、ノートは一緒に移っていない。タブのパスにノートが現れた通知を受けたら、読む前に外す
+ *   （読む前にフォルダの名前が変わると、現れたノートが一緒に移るため。WX10）。
  * - queue：外部変更の処理をタブごとに受けた順に 1 つずつ行う（削除の処理が保存の終わりを待つ間に、作成の処理が
  *   先に走らないように）。
  * - pending：受けたがまだ処理を終えていない通知（O3）。アプリでの移動（E8）でタブを付け替えたら、
@@ -168,6 +171,7 @@ interface ExternalState {
   away: boolean;
   movedTo: VaultPath | null;
   targetLost: boolean;
+  removed: boolean;
   queue: Promise<void>;
   pending: Set<ExternalNotice>;
 }
@@ -437,6 +441,7 @@ export class SaveManager {
         // そちらの方が新しいので、その処理に任せる
         const ext = this.#externalState(docId);
         ext.away = false; // 作り直したファイルは、この後のフォルダの名前変更で一緒に移る
+        ext.removed = false;
         if (ext.generation === externalGeneration) ext.gone = false;
         entry.conflictDisk = null;
         if (entry.failNotified) {
@@ -475,7 +480,7 @@ export class SaveManager {
           // 保存が確かめた消失を、パスの消失の状態にも入れる（先に removed が届いていなくても、後から届く
           // created・modified・renamed の移動先を「再び現れた」として扱うため。O3）
           const ext = this.#externalState(docId);
-          if (!ext.gone) ext.away = false; // どこへ移ったかは、まだ分からない
+          if (!ext.gone) ext.away = ext.removed = false; // どこへ移ったかは、まだ分からない
           ext.gone = true;
           if (this.#d.notices.get(docId) === null) this.#d.notices.set(docId, "removed");
         }
@@ -916,6 +921,7 @@ export class SaveManager {
           const tab = this.#d.tabs.findByPath(change.path);
           if (tab && this.#d.documents.get(tab.docId)) {
             const docId = tab.docId;
+            this.#queueNoteAppeared(docId);
             this.#queueExternal(docId, session, tab.path, (n) => this.#onExternalPresent(docId, n, change.fingerprint));
           }
           break;
@@ -946,6 +952,7 @@ export class SaveManager {
           for (const tab of this.#d.tabs.findUnder(change.to)) {
             if (from.some((t) => t.docId === tab.docId)) continue;
             const docId = tab.docId;
+            if (change.kind === "note") this.#queueNoteAppeared(docId);
             this.#queueExternal(docId, session, tab.path, (n) => this.#onExternalPresent(docId, n, null));
           }
           break;
@@ -957,12 +964,24 @@ export class SaveManager {
           const tab = this.#d.tabs.findByPath(change.path);
           if (tab && this.#d.documents.get(tab.docId)) {
             const docId = tab.docId;
+            if (change.kind === "note") this.#queueNoteAppeared(docId);
             this.#queueExternal(docId, session, tab.path, (n) => this.#onExternalPresent(docId, n, null));
           }
           break;
         }
       }
     }
+  }
+
+  /**
+   * タブのパスにノートが現れた通知を受けた。読んで確かめる前に、削除の通知の印を外す。タブの処理の列に入れるのは、
+   * 先に届いた削除の処理の後に外すためである（WX10）。
+   */
+  #queueNoteAppeared(docId: DocId): void {
+    const s = this.#externalState(docId);
+    s.queue = s.queue.then(() => {
+      s.removed = false;
+    });
   }
 
   /** タブの外部変更の状態（無ければ作る）。 */
@@ -976,6 +995,7 @@ export class SaveManager {
         away: false,
         movedTo: null,
         targetLost: false,
+        removed: false,
         queue: Promise.resolve(),
         pending: new Set(),
       };
@@ -1356,6 +1376,15 @@ export class SaveManager {
     // もう離れたノートは、元のフォルダの名前変更でも削除でも動かない（帯は #followMovedNotices と #loseMovedTarget が
     // 替える。WX8）
     if (s.gone && s.away && !replaced) return;
+    // 消えたと分かっているノートは、元のフォルダの名前変更で一緒に移らない。フォルダの名前変更の後に移動先が消えた場合と
+    // 同じ状態にし、帯は変えない（移動先にノートがあると分かれば、#restoreMovedTarget が移動先を示す帯に戻す。WX10）
+    if (to !== null && s.gone && s.removed && !replaced) {
+      if (sameVaultPath(to, notice.path)) return; // フォルダの大文字・小文字だけが変わった。移動先は無い
+      s.away = true;
+      s.movedTo = to;
+      s.targetLost = true;
+      return;
+    }
     s.gone = true;
     this.#markExternal(docId, kind, to);
   }
@@ -1366,6 +1395,7 @@ export class SaveManager {
     s.away = kind === "renamed";
     s.movedTo = to;
     s.targetLost = false;
+    s.removed = kind === "removed";
     this.#setNotice(docId, kind, to);
     this.#d.documents.setExternalChange(docId, true);
   }
