@@ -624,6 +624,7 @@ export class SaveManager {
           continue;
         }
         const notice = this.#d.notices.get(docId);
+        // 表示している間に帯の移動先が変わったら、#setNotice が差し替える
         const choice = await this.#d.ui.askMissing({
           docId,
           path: doc.path,
@@ -1035,7 +1036,7 @@ export class SaveManager {
     this.#queueMovedNotices(session, (docId, s, movedTo) => {
       if (!isUnderVaultPath(movedTo, path)) return;
       s.targetLost = true;
-      if (external && this.#d.notices.get(docId)?.kind === "renamed") this.#d.notices.set(docId, "removed");
+      if (external && this.#d.notices.get(docId)?.kind === "renamed") this.#setNotice(docId, "removed");
     });
   }
 
@@ -1059,7 +1060,7 @@ export class SaveManager {
         if (this.#d.vaultSession() !== session || !this.#d.documents.get(docId)) return;
         if (!s.gone || !s.away || s.movedTo !== movedTo || s.retarget !== retarget || !lost()) return;
       }
-      this.#d.notices.set(docId, "renamed", movedTo);
+      this.#setNotice(docId, "renamed", movedTo);
     });
   }
 
@@ -1365,8 +1366,17 @@ export class SaveManager {
     s.away = kind === "renamed";
     s.movedTo = to;
     s.targetLost = false;
-    this.#d.notices.set(docId, kind, to);
+    this.#setNotice(docId, kind, to);
     this.#d.documents.setExternalChange(docId, true);
+  }
+
+  /**
+   * 帯の種類と移動先を替える。消失の選択を尋ねている途中なら、その文の移動先も帯に合わせる（選択は閉じない。WX9）。
+   * 移動先が無くなったら null にする（尋ね直したときと同じ、移動先の無い文になる）。
+   */
+  #setNotice(docId: DocId, kind: "modified" | "removed" | "renamed", to: VaultPath | null = null): void {
+    this.#d.notices.set(docId, kind, to);
+    this.#d.ui.updateMissing?.(docId, kind === "renamed" ? to : null);
   }
 
   /** 外部変更の帯を閉じる（削除・移動されたノートで、未保存の内容が無いとき）。 */

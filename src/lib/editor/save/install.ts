@@ -154,6 +154,7 @@ export async function installSaveManagement(): Promise<SaveManager> {
           askMissing: (r) => saveDialogs.askMissing(r),
           askUnsaved: (r) => saveDialogs.askUnsaved(r),
           withdrawMissing: (docId) => saveDialogs.withdrawMissing(docId),
+          updateMissing: (docId, movedTo) => saveDialogs.updateMissing(docId, movedTo),
           askPath: async (request) => {
             // 保存ダイアログの最初のフォルダは元のファイルのフォルダ（request.source。登録したパス）。
             // 既定の名前は入力欄の候補（「名前 (コピー).md」など）のファイル名

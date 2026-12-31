@@ -80,6 +80,40 @@ describe("ダイアログの順番待ち", () => {
   });
 });
 
+describe("消失の選択の移動先の差し替え", () => {
+  it("待っている問いも差し替わる。ほかのノートの問いと、表示中の入力は変わらない", async () => {
+    const root = show(SaveDialogs);
+    const path = saveDialogs.askPath({ title: "別名で保存", message: "保存先", initial: "x.md" });
+    const one = saveDialogs.askMissing({ docId: "1", path: "a.md", movedTo: "b.md", withinLeave: true });
+    const two = saveDialogs.askMissing({ docId: "2", path: "c.md", movedTo: "d.md", withinLeave: false });
+    flushSync();
+    await Promise.resolve();
+    const input = root.querySelector<HTMLInputElement>("dialog input");
+    if (!input) throw new Error("入力欄がありません");
+    input.value = "入力の途中";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.setSelectionRange(2, 2);
+    flushSync();
+    saveDialogs.updateMissing("1", "e.md");
+    flushSync();
+    await Promise.resolve();
+    expect(root.querySelector("dialog input")).toBe(input);
+    expect(input.value).toBe("入力の途中");
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 2]);
+    saveDialogs.answer(null);
+    expect(await path).toBeNull();
+    flushSync();
+    expect(root.textContent).toContain("「e.md」へ名前変更・移動");
+    expect(button(root, "破棄")).toBeTruthy();
+    button(root, "元の場所に作り直す").click();
+    expect(await one).toBe("recreate");
+    flushSync();
+    expect(root.textContent).toContain("「d.md」へ名前変更・移動");
+    saveDialogs.answer(null);
+    expect(await two).toBe("later");
+  });
+});
+
 describe("ダイアログの表示", () => {
   it("競合では両方の内容を並べ、4 つの選択肢を出す", async () => {
     const root = show(SaveDialogs);
