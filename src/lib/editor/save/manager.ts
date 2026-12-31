@@ -1015,7 +1015,7 @@ export class SaveManager {
    * タブのパスは元の名前のままなので、2 つ目の renamed の旧名からはタブを見つけられないか（移動先が変わった）、
    * 見つかっても移動先が違う（ノートの名前の後に、元のフォルダの名前が変わった。WX8）からである。
    * - 帯が閉じられているか、ファイルが再び現れているか、移動先の項目が無くなっていれば何もしない。
-   *   移動先がタブのパスに戻るときは、再出現の処理に任せる。
+   *   移動先がタブのパスに戻るときは、離れた印（away）だけを外し、帯は再出現の処理に任せる。
    */
   #followMovedNotices(session: number, from: VaultPath, to: VaultPath): void {
     this.#queueMovedNotices(session, (docId, s, movedTo) => {
@@ -1023,6 +1023,7 @@ export class SaveManager {
       if (this.#d.notices.get(docId)?.kind !== "renamed") return;
       const next = to + movedTo.slice(from.length);
       if (!sameVaultPath(next, this.#d.documents.get(docId)?.path ?? "")) this.#markExternal(docId, "renamed", next);
+      else s.away = false; // ノートがタブのパスに戻った。この後のフォルダの名前変更では、一緒に移る
     });
   }
 
@@ -1351,8 +1352,9 @@ export class SaveManager {
     await this.#d.documents.waitUntilNotSaving(docId);
     if (!this.#noticeApplies(docId, notice)) return;
     const s = this.#externalState(docId);
-    // もう離れたノートは、元のフォルダの名前変更では移らない（帯の移動先は #followMovedNotices が替える。WX8）
-    if (kind === "renamed" && s.gone && s.away && !replaced) return;
+    // もう離れたノートは、元のフォルダの名前変更でも削除でも動かない（帯は #followMovedNotices と #loseMovedTarget が
+    // 替える。WX8）
+    if (s.gone && s.away && !replaced) return;
     s.gone = true;
     this.#markExternal(docId, kind, to);
   }
