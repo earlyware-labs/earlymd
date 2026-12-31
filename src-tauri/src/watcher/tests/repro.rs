@@ -1098,71 +1098,124 @@ fn repro_events_of_moved_note_folder_taken_out_and_back() {
             rig.move_in("D", "D");
         },
         |others| {
+            let away = note_renamed("D/a.md", "D/f.md");
+            let away = others.iter().position(|c| *c == away);
             let gone = external_removed("D", EntryKind::Folder);
             let gone = others.iter().position(|c| *c == gone);
             let back = others
                 .iter()
                 .position(|c| matches!(c, VaultChange::Created { path, .. } if path.0 == "D/f.md"));
-            matches!((gone, back), (Some(a), Some(b)) if a < b)
+            matches!((away, gone, back), (Some(a), Some(b), Some(c)) if a < b && b < c)
         },
     );
 }
 
-/// ノートの名前が変わって元に戻り、その通知を受けて元のパスを読む前後に、フォルダの名前が変わる。
-/// 読み取りは、画面と同じく `renamed` を受けてすぐ始める（IPC の往復の時間は含まない）。
-/// 「起きた」は、元の名前に戻った通知を受けて読んだのに、フォルダの名前がもう変わっていて読めず、フォルダの
-/// `renamed` がその後に届いた回である
+/// 元のパス `D/a.md` にノートが現れ、その通知を受けて画面が読む前後に、フォルダの名前が変わる。
+/// `prepare` で前の操作をし、`appear` で `D/a.md` にノートを置く。`shown` は、現れたことを示す通知である。
+/// 読み取りは、画面と同じく通知を受けてすぐ始める（IPC の往復の時間は含まない）。
+/// 「起きた」は、通知を受けて読んだのに、フォルダの名前がもう変わっていて読めず、フォルダの `renamed` がその後に
+/// 届いた回である
+fn count_reads_while_the_folder_is_renamed(
+    name: &str,
+    prepare: impl Fn(&Rig) + Sync,
+    appear: impl Fn(&Rig) + Sync,
+    shown: impl Fn(&VaultChange) -> bool + Sync,
+) {
+    run_trials(name, sweep(195_000, 235_000), threads(), |trial| {
+        let sb = Sandbox::new();
+        sb.write("D/a.md", "v0");
+        let mut rig = Rig::open(sb);
+        warm(&rig, "D/a.md");
+        rig.act();
+        prepare(&rig);
+        appear(&rig);
+        let delay = trial.delay_us;
+        let has_shown = |rig: &Rig| rig.changes().iter().any(&shown);
+        let mut read = String::from("通知が届かない");
+        let mut absent = false;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sleep_us(delay);
+                rescan::move_path(rig.sb.path("D"), rig.sb.path("E"));
+                rig.mark("外部：D -> E（済み）");
+            });
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until && !has_shown(&rig) {
+                sleep_us(200);
+            }
+            if has_shown(&rig) {
+                let result = crate::fs_ops::read_note_in(&rig.vault, &vp("D/a.md"));
+                absent = matches!(result, Err(crate::ipc::IpcError::NotFound { .. }));
+                read = match result {
+                    Ok(_) => "読めた".to_string(),
+                    Err(err) => format!("{err:?}"),
+                };
+                rig.mark(&format!("画面にあたる読み取り D/a.md：{read}"));
+            }
+        });
+        rig.idle();
+        let changes = rig.changes();
+        let back = changes.iter().position(&shown);
+        let moved = folder_renamed("D", "E");
+        let moved = changes.iter().position(|c| *c == moved);
+        Outcome {
+            hit: absent && matches!((back, moved), (Some(a), Some(b)) if a < b),
+            note: read,
+            log: rig.dump(all),
+        }
+    });
+}
+
+/// ノートの名前が変わって、元に戻る
 #[test]
 #[ignore = "WX8：本物の監視で再現を試す"]
 fn repro_note_renamed_back_and_read_while_the_folder_is_renamed() {
-    run_trials(
+    count_reads_while_the_folder_is_renamed(
         "元の名前に戻った通知を受けてノートを読む時刻の前後に、フォルダの名前を変える（外部の操作だけ）",
-        sweep(195_000, 235_000),
-        threads(),
-        |trial| {
-            let sb = Sandbox::new();
-            sb.write("D/a.md", "v0");
-            let mut rig = Rig::open(sb);
-            warm(&rig, "D/a.md");
-            rig.act();
-            external_rename(&rig, "D/a.md", "D/f.md");
+        |rig| {
+            external_rename(rig, "D/a.md", "D/f.md");
             sleep_us(1_000_000);
-            external_rename(&rig, "D/f.md", "D/a.md");
-            let delay = trial.delay_us;
-            let mut read = String::from("通知が届かない");
-            let mut absent = false;
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    sleep_us(delay);
-                    rescan::move_path(rig.sb.path("D"), rig.sb.path("E"));
-                    rig.mark("外部：D -> E（済み）");
-                });
-                let until = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < until && !rig.has_renamed("D/f.md", "D/a.md") {
-                    sleep_us(200);
-                }
-                if rig.has_renamed("D/f.md", "D/a.md") {
-                    let result = crate::fs_ops::read_note_in(&rig.vault, &vp("D/a.md"));
-                    absent = matches!(result, Err(crate::ipc::IpcError::NotFound { .. }));
-                    read = match result {
-                        Ok(_) => "読めた".to_string(),
-                        Err(err) => format!("{err:?}"),
-                    };
-                    rig.mark(&format!("画面にあたる読み取り D/a.md：{read}"));
-                }
-            });
-            rig.idle();
-            let changes = rig.changes();
-            let back = note_renamed("D/f.md", "D/a.md");
-            let back = changes.iter().position(|c| *c == back);
-            let moved = folder_renamed("D", "E");
-            let moved = changes.iter().position(|c| *c == moved);
-            Outcome {
-                hit: absent && matches!((back, moved), (Some(a), Some(b)) if a < b),
-                note: read,
-                log: rig.dump(all),
-            }
         },
+        |rig| external_rename(rig, "D/f.md", "D/a.md"),
+        |c| *c == note_renamed("D/f.md", "D/a.md"),
+    );
+}
+
+/// 移動先のノートが消えて作り直されてから、元の名前に戻る
+#[test]
+#[ignore = "WX8：本物の監視で再現を試す"]
+fn repro_recreated_note_renamed_back_and_read_while_the_folder_is_renamed() {
+    count_reads_while_the_folder_is_renamed(
+        "作り直された移動先が元の名前に戻り、その通知を受けてノートを読む時刻の前後に、フォルダの名前を変える（外部の操作だけ）",
+        |rig| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(1_000_000);
+            external_remove(rig, "D/f.md");
+            sleep_us(1_000_000);
+            rig.mark("外部：D/f.md を作り直す");
+            rig.sb.write("D/f.md", "recreated");
+            sleep_us(1_000_000);
+        },
+        |rig| external_rename(rig, "D/f.md", "D/a.md"),
+        |c| *c == note_renamed("D/f.md", "D/a.md"),
+    );
+}
+
+/// ノートの名前が変わった後、元の名前で別のノートが作られる
+#[test]
+#[ignore = "WX8：本物の監視で再現を試す"]
+fn repro_note_created_at_the_old_name_and_read_while_the_folder_is_renamed() {
+    count_reads_while_the_folder_is_renamed(
+        "元の名前で作られた通知を受けてノートを読む時刻の前後に、フォルダの名前を変える（外部の操作だけ）",
+        |rig| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(1_000_000);
+        },
+        |rig| {
+            rig.mark("外部：D/a.md を作る");
+            rig.sb.write("D/a.md", "another");
+        },
+        |c| matches!(c, VaultChange::Created { path, .. } if path.0 == "D/a.md"),
     );
 }
 
