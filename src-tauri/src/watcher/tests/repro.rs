@@ -821,6 +821,404 @@ fn repro_events_of_app_save_onto_a_removed_moved_note_then_renamed() {
     );
 }
 
+/// WX8 の列を数える。「起きた」は、`modified` を除いた変更が `expected` と同じ順で届いた回である
+fn count_expected_events(
+    name: &str,
+    computed: bool,
+    act: impl Fn(&Rig, u64) + Sync,
+    expected: &[VaultChange],
+) {
+    count_events(name, computed, act, |others| others == expected);
+}
+
+/// 外部で名前を変える
+fn external_rename(rig: &Rig, from: &str, to: &str) {
+    rig.mark(&format!("外部：{from} -> {to}"));
+    fs::rename(rig.sb.path(from), rig.sb.path(to)).unwrap();
+}
+
+/// 外部でノートを消す
+fn external_remove(rig: &Rig, rel: &str) {
+    rig.mark(&format!("外部：{rel} を消す"));
+    fs::remove_file(rig.sb.path(rel)).unwrap();
+}
+
+/// 外部のノートの名前変更の通知
+fn note_renamed(from: &str, to: &str) -> VaultChange {
+    renamed(from, to, EntryKind::Note, ChangeOrigin::External)
+}
+
+/// 外部のフォルダの名前変更の通知
+fn folder_renamed(from: &str, to: &str) -> VaultChange {
+    renamed(from, to, EntryKind::Folder, ChangeOrigin::External)
+}
+
+/// 外部で項目が無くなった通知
+fn external_removed(rel: &str, kind: EntryKind) -> VaultChange {
+    VaultChange::Removed {
+        path: vp(rel),
+        kind,
+        origin: ChangeOrigin::External,
+    }
+}
+
+/// 中のノートの名前を変え、続けてフォルダの名前を変える
+fn rename_child_then_folder(rig: &Rig, delay_us: u64) {
+    external_rename(rig, "D/a.md", "D/f.md");
+    sleep_us(delay_us);
+    external_rename(rig, "D", "E");
+}
+
+/// 写しの指紋が計算済みの列
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_child_rename_then_folder_rename() {
+    count_expected_events(
+        "通知の列：中のノートの名前を変え、続けてフォルダの名前を変える（指紋が計算済み。外部の操作だけ）",
+        true,
+        rename_child_then_folder,
+        &[note_renamed("D/a.md", "D/f.md"), folder_renamed("D", "E")],
+    );
+}
+
+/// 写しの指紋が未計算の列
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_uncomputed_child_rename_then_folder_rename() {
+    count_expected_events(
+        "通知の列：中のノートの名前を変え、続けてフォルダの名前を変える（指紋が未計算。外部の操作だけ）",
+        false,
+        rename_child_then_folder,
+        &[note_renamed("D/a.md", "D/f.md"), folder_renamed("D", "E")],
+    );
+}
+
+/// ノートを別のファイルへ退け、同じ名前で新しい内容を置く保存（退避つきの保存）の直後に、フォルダの名前を変える。
+/// ノートは `E/a.md` にある。退けたファイルの方を移動先として示さないことを、画面の側の試験で確かめる
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_save_with_backup_then_folder_rename() {
+    count_events(
+        "通知の列：退避つきの保存でノートを置き換え、続けてフォルダの名前を変える（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            rig.mark("外部：D/a.tmp.md を作る");
+            rig.sb.write("D/a.tmp.md", "v1-external-edit");
+            external_rename(rig, "D/a.md", "D/a.bak.md");
+            external_rename(rig, "D/a.tmp.md", "D/a.md");
+            sleep_us(delay_us);
+            external_rename(rig, "D", "E");
+        },
+        |others| {
+            let position = |change: &VaultChange| others.iter().position(|c| c == change);
+            let away = position(&note_renamed("D/a.md", "D/a.bak.md"));
+            let folder = position(&folder_renamed("D", "E"));
+            matches!((away, folder), (Some(a), Some(b)) if a < b)
+        },
+    );
+}
+
+/// 移動先の名前が、消失の選択を表示している間に変わる。1 つ目の名前変更の 2 秒後に、アプリが元の名前へ保存しようとして
+/// 消失を見つける（画面はここで選択を出す）
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_rename_while_the_missing_dialog_is_shown() {
+    count_expected_events(
+        "通知の列：ノートの名前が変わり、アプリの保存が消失で終わった後に、もう一度名前が変わる",
+        true,
+        |rig, delay_us| {
+            let expected = disk_fp(&rig.sb, "D/a.md");
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(2_000_000);
+            rig.app_save("D/a.md", "mine", Some(expected));
+            sleep_us(delay_us);
+            external_rename(rig, "D/f.md", "D/g.md");
+        },
+        &[
+            note_renamed("D/a.md", "D/f.md"),
+            note_renamed("D/f.md", "D/g.md"),
+        ],
+    );
+}
+
+/// ノートの名前が変わった後に、そのノートが消える
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_note_rename_then_removal() {
+    count_expected_events(
+        "通知の列：ノートの名前を変え、続けて消す（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(delay_us);
+            external_remove(rig, "D/f.md");
+        },
+        &[
+            note_renamed("D/a.md", "D/f.md"),
+            external_removed("D/f.md", EntryKind::Note),
+        ],
+    );
+}
+
+/// フォルダの名前が変わった後に、中のノートが消える
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_folder_rename_then_child_removal() {
+    count_expected_events(
+        "通知の列：フォルダの名前を変え、続けて中のノートを消す（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            external_rename(rig, "D", "E");
+            sleep_us(delay_us);
+            external_remove(rig, "E/a.md");
+        },
+        &[
+            folder_renamed("D", "E"),
+            external_removed("E/a.md", EntryKind::Note),
+        ],
+    );
+}
+
+/// フォルダの名前が変わった後に、そのフォルダが Vault の外へ移る（ごみ箱へ送るときも、記録は同じになる）
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_folder_rename_then_folder_removal() {
+    count_expected_events(
+        "通知の列：フォルダの名前を変え、続けてそのフォルダを Vault の外へ移す（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            fs::create_dir_all(rig.sb.base.join("outside")).unwrap();
+            external_rename(rig, "D", "E");
+            sleep_us(delay_us);
+            rig.mark("外部：E を Vault の外へ移す");
+            rig.move_out("E", "E");
+        },
+        &[
+            folder_renamed("D", "E"),
+            external_removed("E", EntryKind::Folder),
+        ],
+    );
+}
+
+/// フォルダの名前が変わった後に、中のノートが消え、同じ名前で作り直される（同期の道具が消してから作る場合など）。
+/// 「起きた」は、`removed` の後に、同じ名前の `created` が届いた回である
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_folder_rename_then_child_recreated() {
+    count_events(
+        "通知の列：フォルダの名前を変え、続けて中のノートを消して同じ名前で作り直す（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            external_rename(rig, "D", "E");
+            sleep_us(delay_us);
+            external_remove(rig, "E/a.md");
+            sleep_us(delay_us);
+            rig.mark("外部：E/a.md を作り直す");
+            rig.sb.write("E/a.md", "v0");
+        },
+        |others| {
+            let removed = external_removed("E/a.md", EntryKind::Note);
+            let gone = others.iter().position(|c| *c == removed);
+            let back = others
+                .iter()
+                .position(|c| matches!(c, VaultChange::Created { path, .. } if path.0 == "E/a.md"));
+            matches!((gone, back), (Some(a), Some(b)) if a < b)
+        },
+    );
+}
+
+/// 移動先のノートが消えた後に、同じ名前のフォルダができる（ノートが戻ったのではない）
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_moved_note_replaced_by_a_folder() {
+    count_events(
+        "通知の列：名前が変わったフォルダの中のノートを消し、同じ名前のフォルダを作る（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            external_rename(rig, "D", "E");
+            sleep_us(delay_us);
+            external_remove(rig, "E/a.md");
+            sleep_us(delay_us);
+            rig.mark("外部：フォルダ E/a.md を作る");
+            fs::create_dir(rig.sb.path("E/a.md")).unwrap();
+        },
+        |others| {
+            let removed = external_removed("E/a.md", EntryKind::Note);
+            let gone = others.iter().position(|c| *c == removed);
+            let back = others.iter().position(|c| {
+                matches!(c, VaultChange::Created { path, kind: EntryKind::Folder, .. } if path.0 == "E/a.md")
+            });
+            matches!((gone, back), (Some(a), Some(b)) if a < b)
+        },
+    );
+}
+
+/// 移動先のフォルダが無くなった後に、同じ名前のノートが入った別のフォルダが、名前変更でそこに入る
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_moved_folder_replaced_by_another_folder() {
+    count_events(
+        "通知の列：名前が変わったフォルダを Vault の外へ移し、同じ名前のノートのある別のフォルダをその名前にする（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            rig.mark("外部：X/a.md を作る");
+            rig.sb.write("X/a.md", "another");
+            fs::create_dir_all(rig.sb.base.join("outside")).unwrap();
+            sleep_us(1_000_000);
+            external_rename(rig, "D", "E");
+            sleep_us(delay_us);
+            rig.mark("外部：E を Vault の外へ移す");
+            rig.move_out("E", "E");
+            sleep_us(delay_us);
+            external_rename(rig, "X", "E");
+        },
+        |others| {
+            let position = |change: &VaultChange| others.iter().position(|c| c == change);
+            let gone = position(&external_removed("E", EntryKind::Folder));
+            let back = position(&folder_renamed("X", "E"));
+            matches!((gone, back), (Some(a), Some(b)) if a < b)
+        },
+    );
+}
+
+/// 名前が変わったノートの入ったフォルダを、Vault の外へ移して、戻す
+#[test]
+#[ignore = "WX8：本物の監視で通知の列を記録する"]
+fn repro_events_of_moved_note_folder_taken_out_and_back() {
+    count_events(
+        "通知の列：ノートの名前を変え、そのフォルダを Vault の外へ移して戻す（外部の操作だけ）",
+        true,
+        |rig, delay_us| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(delay_us);
+            rig.mark("外部：D を Vault の外へ移す");
+            rig.move_out("D", "D");
+            sleep_us(delay_us);
+            rig.mark("外部：D を Vault に戻す");
+            rig.move_in("D", "D");
+        },
+        |others| {
+            let away = note_renamed("D/a.md", "D/f.md");
+            let away = others.iter().position(|c| *c == away);
+            let gone = external_removed("D", EntryKind::Folder);
+            let gone = others.iter().position(|c| *c == gone);
+            let back = others
+                .iter()
+                .position(|c| matches!(c, VaultChange::Created { path, .. } if path.0 == "D/f.md"));
+            matches!((away, gone, back), (Some(a), Some(b), Some(c)) if a < b && b < c)
+        },
+    );
+}
+
+/// 元のパス `D/a.md` にノートが現れ、その通知を受けて画面が読む前後に、フォルダの名前が変わる。
+/// `prepare` で前の操作をし、`appear` で `D/a.md` にノートを置く。`shown` は、現れたことを示す通知である。
+/// 読み取りは、画面と同じく通知を受けてすぐ始める（IPC の往復の時間は含まない）。
+/// 「起きた」は、通知を受けて読んだのに、フォルダの名前がもう変わっていて読めず、フォルダの `renamed` がその後に
+/// 届いた回である
+fn count_reads_while_the_folder_is_renamed(
+    name: &str,
+    prepare: impl Fn(&Rig) + Sync,
+    appear: impl Fn(&Rig) + Sync,
+    shown: impl Fn(&VaultChange) -> bool + Sync,
+) {
+    run_trials(name, sweep(195_000, 235_000), threads(), |trial| {
+        let sb = Sandbox::new();
+        sb.write("D/a.md", "v0");
+        let mut rig = Rig::open(sb);
+        warm(&rig, "D/a.md");
+        rig.act();
+        prepare(&rig);
+        appear(&rig);
+        let delay = trial.delay_us;
+        let has_shown = |rig: &Rig| rig.changes().iter().any(&shown);
+        let mut read = String::from("通知が届かない");
+        let mut absent = false;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sleep_us(delay);
+                rescan::move_path(rig.sb.path("D"), rig.sb.path("E"));
+                rig.mark("外部：D -> E（済み）");
+            });
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until && !has_shown(&rig) {
+                sleep_us(200);
+            }
+            if has_shown(&rig) {
+                let result = crate::fs_ops::read_note_in(&rig.vault, &vp("D/a.md"));
+                absent = matches!(result, Err(crate::ipc::IpcError::NotFound { .. }));
+                read = match result {
+                    Ok(_) => "読めた".to_string(),
+                    Err(err) => format!("{err:?}"),
+                };
+                rig.mark(&format!("画面にあたる読み取り D/a.md：{read}"));
+            }
+        });
+        rig.idle();
+        let changes = rig.changes();
+        let back = changes.iter().position(&shown);
+        let moved = folder_renamed("D", "E");
+        let moved = changes.iter().position(|c| *c == moved);
+        Outcome {
+            hit: absent && matches!((back, moved), (Some(a), Some(b)) if a < b),
+            note: read,
+            log: rig.dump(all),
+        }
+    });
+}
+
+/// ノートの名前が変わって、元に戻る
+#[test]
+#[ignore = "WX8：本物の監視で再現を試す"]
+fn repro_note_renamed_back_and_read_while_the_folder_is_renamed() {
+    count_reads_while_the_folder_is_renamed(
+        "元の名前に戻った通知を受けてノートを読む時刻の前後に、フォルダの名前を変える（外部の操作だけ）",
+        |rig| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(1_000_000);
+        },
+        |rig| external_rename(rig, "D/f.md", "D/a.md"),
+        |c| *c == note_renamed("D/f.md", "D/a.md"),
+    );
+}
+
+/// 移動先のノートが消えて作り直されてから、元の名前に戻る
+#[test]
+#[ignore = "WX8：本物の監視で再現を試す"]
+fn repro_recreated_note_renamed_back_and_read_while_the_folder_is_renamed() {
+    count_reads_while_the_folder_is_renamed(
+        "作り直された移動先が元の名前に戻り、その通知を受けてノートを読む時刻の前後に、フォルダの名前を変える（外部の操作だけ）",
+        |rig| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(1_000_000);
+            external_remove(rig, "D/f.md");
+            sleep_us(1_000_000);
+            rig.mark("外部：D/f.md を作り直す");
+            rig.sb.write("D/f.md", "recreated");
+            sleep_us(1_000_000);
+        },
+        |rig| external_rename(rig, "D/f.md", "D/a.md"),
+        |c| *c == note_renamed("D/f.md", "D/a.md"),
+    );
+}
+
+/// ノートの名前が変わった後、元の名前で別のノートが作られる
+#[test]
+#[ignore = "WX8：本物の監視で再現を試す"]
+fn repro_note_created_at_the_old_name_and_read_while_the_folder_is_renamed() {
+    count_reads_while_the_folder_is_renamed(
+        "元の名前で作られた通知を受けてノートを読む時刻の前後に、フォルダの名前を変える（外部の操作だけ）",
+        |rig| {
+            external_rename(rig, "D/a.md", "D/f.md");
+            sleep_us(1_000_000);
+        },
+        |rig| {
+            rig.mark("外部：D/a.md を作る");
+            rig.sb.write("D/a.md", "another");
+        },
+        |c| matches!(c, VaultChange::Created { path, .. } if path.0 == "D/a.md"),
+    );
+}
+
 /// フォルダの中のノートを書き換えた直後に、フォルダの名前を変える
 #[test]
 #[ignore = "WX1F：本物の監視で再現を試す"]
